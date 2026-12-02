@@ -17,7 +17,14 @@ import {
 	parseQueryParams,
 	parseRequest,
 } from "./parse";
-import { ScramjetHeaders } from "@/shared";
+import { flagEnabled, ScramjetHeaders } from "@/shared";
+import {
+	createDocumentPolicy,
+	type DocumentPolicy,
+	handlerHash,
+	policyHeaderFor,
+} from "@rewriters/policy";
+import { createRealmHandlerStub } from "@rewriters/realm";
 import { isDocument, isRedirect, normalizeContentType } from "./util";
 import { rewriteBody } from "./body";
 import { Tap } from "@/Tap";
@@ -31,7 +38,7 @@ import {
 	worstFetchSite,
 	registrableDomain,
 } from "./headers";
-import { Object_keys, _URL } from "@/shared/snapshot";
+import { Error, Object_keys, _URL } from "@/shared/snapshot";
 import {
 	acceptClientHints,
 	hintsReachable,
@@ -40,9 +47,52 @@ import {
 	readyClientHints,
 } from "./clienthints";
 
+/**
+ * In realm mode each document response gets a content security policy of its
+ * own, and the nonce in it goes on the scripts the rewritten markup keeps. The
+ * browser then refuses any script the rewriter did not account for, whatever it
+ * misread.
+ */
+function realmDocumentPolicy(
+	handler: ScramjetFetchHandler,
+	parsed: ScramjetFetchParsed,
+): DocumentPolicy | undefined {
+	if (!flagEnabled("realmExecution", handler.context)) {
+		return undefined;
+	}
+	if (!isDocument(parsed)) return undefined;
+	const eventType = handler.context.config.realm?.eventType;
+	if (typeof eventType !== "string" || eventType === "") {
+		throw new Error(
+			"realmExecution is on but the config names no realm event type",
+		);
+	}
+	const policy = createDocumentPolicy();
+	// Every event handler stub is this one text, so one hash admits the page's handlers,
+	// including the ones it creates after this response was sent
+	policy.handlerHashes.add(handlerHash(createRealmHandlerStub(eventType)));
+	return policy;
+}
+
+/** Sets the realm mode policy on a response that can hold script, replacing the page's own */
+function applyDocumentPolicy(
+	handler: ScramjetFetchHandler,
+	parsed: ScramjetFetchParsed,
+	headers: ScramjetHeaders,
+	policy: DocumentPolicy | undefined,
+) {
+	if (!flagEnabled("realmExecution", handler.context)) return;
+	const header = policyHeaderFor(parsed.destination, policy);
+	if (header === null) return;
+	headers.set("Content-Security-Policy", header);
+	// The nonce in the header is this response's own, so no cache may hand it to another visitor,
+	// and a document that holds a realm cannot be restored from the back-forward cache
+	headers.set("Cache-Control", "private, no-store");
+}
+
 export async function doHandleFetch(
 	handler: ScramjetFetchHandler,
-	request: ScramjetFetchRequest
+	request: ScramjetFetchRequest,
 ): Promise<ScramjetFetchResponse> {
 	const parsed = parseRequest(request, handler);
 	parsed.referrer = determineReferrer(handler, request, parsed);
@@ -59,7 +109,7 @@ export async function doHandleFetch(
 	await Tap.dispatch(
 		handler.hooks.fetch.intercept,
 		interceptCtx,
-		interceptProps
+		interceptProps,
 	);
 	if (interceptProps.response) {
 		return interceptProps.response;
@@ -73,7 +123,7 @@ export async function doHandleFetch(
 		// made sense of and the next could not - the fields took the place of
 		// whatever the page stamped on the form's URL
 		const location = new _URL(
-			rewriteUrl(parsed.url, handler.context, parsed.meta)
+			rewriteUrl(parsed.url, handler.context, parsed.meta),
 		);
 		location.search = "";
 		const { params } = parseQueryParams(request.rawUrl.searchParams);
@@ -124,13 +174,13 @@ export async function doHandleFetch(
 				request,
 				parsed,
 				response.rawHeaders,
-				response.status
+				response.status,
 			);
 			newheaders = await rewriteRequestHeaders(request, handler, parsed);
 			response = await doNetworkFetch(handler, request, parsed, newheaders);
 			acceptClientHints(
 				parsed.url,
-				ScramjetHeaders.fromRawHeaders(response.rawHeaders)
+				ScramjetHeaders.fromRawHeaders(response.rawHeaders),
 			);
 		}
 	}
@@ -141,14 +191,14 @@ export async function doHandleFetch(
 		request,
 		parsed,
 		response.rawHeaders,
-		response.status
+		response.status,
 	);
 
 	const responseHeaders = await rewriteResponseHeaders(
 		handler,
 		request,
 		parsed,
-		response.rawHeaders
+		response.rawHeaders,
 	);
 
 	if (isRedirect(response)) {
@@ -159,7 +209,7 @@ export async function doHandleFetch(
 		const initiatorOriginUrl = resolveFetchInitiatorUrl(
 			request,
 			parsed,
-			handler
+			handler,
 		);
 
 		// Cross-site redirect poisoning (SameSite): if this hop was cross-site, or a
@@ -192,7 +242,7 @@ export async function doHandleFetch(
 		if (isDocument(parsed)) {
 			location.searchParams.set(
 				QP.referrerPolicy,
-				parsed.initialReferrerPolicy ?? request.rawReferrerPolicy ?? ""
+				parsed.initialReferrerPolicy ?? request.rawReferrerPolicy ?? "",
 			);
 		}
 		if (crossSiteRedirect) location.searchParams.set(QP.crossSiteRedirect, "1");
@@ -208,14 +258,22 @@ export async function doHandleFetch(
 		responseHeaders.set("location", location.href);
 	}
 
+	const documentPolicy = realmDocumentPolicy(handler, parsed);
 	if (response.body && !isRedirect(response)) {
-		responseBody = await rewriteBody(handler, request, parsed, response);
+		responseBody = await rewriteBody(
+			handler,
+			request,
+			parsed,
+			response,
+			documentPolicy,
+		);
 
 		// After rewriting HTML, the body is a JS string which will be encoded as
 		// UTF-8 by the Response constructor. Normalize the Content-Type charset so
 		// the browser doesn't try to decode UTF-8 bytes with the original encoding.
 		normalizeContentType(parsed, responseHeaders);
 	}
+	applyDocumentPolicy(handler, parsed, responseHeaders, documentPolicy);
 
 	const respcontext: typeof handler.hooks.fetch.response.context = {
 		request,
@@ -239,7 +297,7 @@ export async function doNetworkFetch(
 	handler: ScramjetFetchHandler,
 	request: ScramjetFetchRequest,
 	parsed: ScramjetFetchParsed,
-	newheaders: ScramjetHeaders
+	newheaders: ScramjetHeaders,
 ): Promise<BareResponse> {
 	const init = {
 		body: request.body,
@@ -285,7 +343,7 @@ export async function doNetworkFetch(
 	await Tap.dispatch(
 		handler.hooks.fetch.preresponse,
 		prerespcontext,
-		prerespprops
+		prerespprops,
 	);
 
 	return prerespprops.response;
@@ -298,7 +356,7 @@ function isBlobOrDataUrl(url: _URL): boolean {
 async function handleBlobOrDataUrlFetch(
 	handler: ScramjetFetchHandler,
 	request: ScramjetFetchRequest,
-	parsed: ScramjetFetchParsed
+	parsed: ScramjetFetchParsed,
 ): Promise<ScramjetFetchResponse> {
 	let response: BareResponse;
 	// the method travels with the URL, since the platform decides what each
@@ -310,13 +368,13 @@ async function handleBlobOrDataUrlFetch(
 		// parsed, rather than read again from a normalized path that carries
 		// neither query nor fragment
 		response = BareResponse.fromNativeResponse(
-			await handler.fetchDataUrl(parsed.url.href, init)
+			await handler.fetchDataUrl(parsed.url.href, init),
 		);
 	} else {
 		const blobUrl = unrewriteBlob(
 			request.rawUrl.pathname.substring(handler.context.prefix.pathname.length),
 			handler.context,
-			parsed.meta
+			parsed.meta,
 		);
 		if (parsed.isFakeDataURL) {
 			/*
@@ -339,26 +397,28 @@ async function handleBlobOrDataUrlFetch(
 			}
 			if (!recovered || recovered.protocol !== "data:") {
 				throw new TypeError(
-					"a fake data URL did not hold a data: URL, so it is not fetched"
+					"a fake data URL did not hold a data: URL, so it is not fetched",
 				);
 			}
 			response = BareResponse.fromNativeResponse(
-				await handler.fetchDataUrl(recovered.href, init)
+				await handler.fetchDataUrl(recovered.href, init),
 			);
 		} else {
 			response = BareResponse.fromNativeResponse(
-				await handler.fetchBlobUrl(blobUrl, init)
+				await handler.fetchBlobUrl(blobUrl, init),
 			);
 		}
 	}
 
 	let body: BodyType;
+	const documentPolicy = realmDocumentPolicy(handler, parsed);
 	if (response.body) {
 		body = await rewriteBody(
 			handler,
 			request,
 			parsed,
-			response as BareResponse
+			response as BareResponse,
+			documentPolicy,
 		);
 	}
 	const headers = ScramjetHeaders.fromRawHeaders(response.rawHeaders);
@@ -368,6 +428,7 @@ async function handleBlobOrDataUrlFetch(
 
 	// blob urls actually *can* set charsets, so we need to normalize them if it goes down the html path
 	normalizeContentType(parsed, headers);
+	applyDocumentPolicy(handler, parsed, headers, documentPolicy);
 
 	if (handler.crossOriginIsolated) {
 		headers.set("Cross-Origin-Opener-Policy", "same-origin");
@@ -387,7 +448,7 @@ async function handleCookies(
 	request: ScramjetFetchRequest,
 	parsed: ScramjetFetchParsed,
 	rawHeaders: RawHeaders,
-	status: number
+	status: number,
 ) {
 	const values: string[] = [];
 	const cookies = [];

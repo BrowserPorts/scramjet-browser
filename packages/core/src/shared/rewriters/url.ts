@@ -1,7 +1,12 @@
-import { ScramjetContext } from "@/shared";
-import { providers } from "@/shared/providers";
+import { flagEnabled, ScramjetContext } from "@/shared";
 import type { UrlCodec } from "@/plugins/types";
 import { QP } from "@/fetch/parse";
+import { isJavascriptUrl, parserReadableUrl } from "@rewriters/javascript-url";
+import {
+	JAVASCRIPT_URL_LABEL,
+	REALM_INERT_JAVASCRIPT_URL,
+} from "@rewriters/realm";
+import { scriptTextRewriter } from "@rewriters/script-text";
 
 import {
 	TextEncoder_encode,
@@ -14,10 +19,13 @@ import {
 	String,
 	String_charCodeAt,
 	String_indexOf,
+	String_slice,
 	String_startsWith,
 	String_substring,
 	URL_createObjectURL,
 } from "../snapshot";
+
+export { isJavascriptUrl, parserReadableUrl };
 
 // user: manually triggered navigation
 // link: the href of a hyperlink, followed when it is activated
@@ -115,7 +123,7 @@ export function isFragmentOnly(url: string): boolean {
 export function sameDocumentUrl(
 	withoutFragment: string,
 	fragment: string | null,
-	meta: URLMeta
+	meta: URLMeta,
 ): string | null {
 	if (meta.rawUrl === undefined) return null;
 	if (splitFragment(meta.origin.href)[0] !== withoutFragment) return null;
@@ -131,7 +139,7 @@ export function sameDocumentUrl(
  */
 export function frozenBaseUrl(
 	href: string,
-	fallback: string | URL
+	fallback: string | URL,
 ): _URL | null {
 	const url = tryCanParseURL(href, fallback);
 	if (!url || url.protocol === "data:" || url.protocol === "javascript:")
@@ -163,7 +171,7 @@ function blobTail(blob: _URL): string {
 export function rewriteBlob(
 	url: string,
 	context: ScramjetContext,
-	meta: URLMeta
+	meta: URLMeta,
 ) {
 	const blob = new _URL(url.substring("blob:".length));
 
@@ -173,7 +181,7 @@ export function rewriteBlob(
 export function unrewriteBlob(
 	url: string,
 	context: ScramjetContext,
-	_meta: URLMeta
+	_meta: URLMeta,
 ) {
 	const blob = new _URL(url.substring("blob:".length));
 
@@ -189,7 +197,7 @@ function rewriteUrlWithCodec(
 	url: string,
 	codec: UrlCodec,
 	context: ScramjetContext,
-	meta: URLMeta
+	meta: URLMeta,
 ): string {
 	if (
 		String_startsWith(url, "blob:") ||
@@ -222,7 +230,7 @@ function rewriteUrlWithCodec(
 function rewriteDataUrl(
 	url: string,
 	context: ScramjetContext,
-	meta: URLMeta
+	meta: URLMeta,
 ): string {
 	// chrome refuses a request to a service worker with a URL over 2MB
 	const URL_MAX_LENGTH = 1024 * 1024 * 2;
@@ -263,22 +271,28 @@ export function rewriteUrl(
 	url: string | URL,
 	context: ScramjetContext,
 	meta: URLMeta,
-	options?: RewriteUrlOptions
+	options?: RewriteUrlOptions,
 ) {
 	url = String(url);
 
-	if (String_startsWith(url, "javascript:")) {
+	if (isJavascriptUrl(url)) {
+		// The browser refuses a javascript: URL its policy has no 'unsafe-inline' for, and the
+		// code in it must not run in this document's own realm. The client runs it in the
+		// realm when the link or form is used, from the copy kept in the original attribute.
+		if (flagEnabled("realmExecution", context)) {
+			return REALM_INERT_JAVASCRIPT_URL;
+		}
 		// a runtime without the script rewriter leaves script text as written
-		const rewriteJs = providers().rewriteJs;
+		const rewriteJs = scriptTextRewriter(context);
 		if (!rewriteJs) return url;
 
 		return (
 			"javascript:" +
 			rewriteJs(
-				url.slice("javascript:".length),
-				"(javascript: url)",
+				String_slice(parserReadableUrl(url), "javascript:".length),
+				JAVASCRIPT_URL_LABEL,
 				context,
-				meta
+				meta,
 			)
 		);
 	} else if (context.codec) {
@@ -378,7 +392,7 @@ export function rewriteUrl(
 export function rewriteHistoryUrl(
 	url: URL,
 	context: ScramjetContext,
-	meta: URLMeta
+	meta: URLMeta,
 ): string {
 	const [withoutFragment, fragment] = splitFragment(url.href);
 	if (meta.rawUrl === undefined) return rewriteUrl(url, context, meta);
@@ -428,7 +442,7 @@ export function canHaveItsURLRewritten(document: URL, target: URL): boolean {
 export function unrewriteUrl(url: string | URL, context: ScramjetContext) {
 	url = String(url);
 	if (context.codec) return context.codec.decode(url) ?? url;
-	if (String_startsWith(url, "javascript:")) {
+	if (isJavascriptUrl(url)) {
 		//TODO
 		return url;
 	} else if (String_startsWith(url, "blob:")) {
@@ -464,7 +478,7 @@ export function unrewriteUrl(url: string | URL, context: ScramjetContext) {
 
 		return (
 			context.interface.codecDecode(
-				realUrl.href.slice(context.prefix.href.length)
+				realUrl.href.slice(context.prefix.href.length),
 			) + (fragment ?? "")
 		);
 	} else if (url == "") {

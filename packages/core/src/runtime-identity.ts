@@ -4,7 +4,7 @@ import {
 	String_charCodeAt,
 	String_fromCharCode,
 	String_slice,
-	String_startsWith
+	String_startsWith,
 } from "./shared/snapshot";
 import { IDENTITY_NAMES, type IdentityName } from "./runtime-identity-names";
 
@@ -30,7 +30,7 @@ if (names) {
 	for (let i = 0; i < IDENTITY_NAMES.length; i++) {
 		if (!Object.prototype.hasOwnProperty.call(names, IDENTITY_NAMES[i]))
 			throw new TypeError(
-				`The build gave Scramjet no name for ${IDENTITY_NAMES[i]}`
+				`The build gave Scramjet no name for ${IDENTITY_NAMES[i]}`,
 			);
 	}
 }
@@ -50,7 +50,7 @@ const attributeKey =
  */
 export function identityName(
 	value: IdentityName,
-	table: Readonly<Record<IdentityName, string>> | undefined = names
+	table: Readonly<Record<IdentityName, string>> | undefined = names,
 ): string {
 	if (!table) return value;
 	if (!Object.prototype.hasOwnProperty.call(table, value))
@@ -77,11 +77,12 @@ export const wasmNamespace = identityName("WASM");
 export const messageFields = {
 	type: identityName("$scramjet$messagetype"),
 	origin: identityName("$scramjet$origin"),
+	source: identityName("$scramjet$source"),
 	data: identityName("$scramjet$data"),
 	target: identityName("$scramjet$target"),
 	clientId: keyedBuild
 		? identityName("$scramjet$data") + "i"
-		: "$scramjet$clientid"
+		: "$scramjet$clientid",
 };
 
 const mirrorPrefix = internalAttributePrefix + "-";
@@ -119,7 +120,7 @@ export function logicalMirrorAttribute(name: string): string | null {
 		result += String_fromCharCode(
 			code ^
 				(attributeKey[index % attributeKey.length] << 8) ^
-				attributeKey[(index + 1) % attributeKey.length]
+				attributeKey[(index + 1) % attributeKey.length],
 		);
 	}
 	return result;

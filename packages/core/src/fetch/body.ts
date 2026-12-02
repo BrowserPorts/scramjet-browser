@@ -15,6 +15,7 @@ import {
 	rewriteWorkers,
 } from "@/shared";
 import { sniffEncoding } from "@/shared/sniffEncoding";
+import type { DocumentPolicy } from "@rewriters/policy";
 import { documentReferrer } from "./headers";
 import {
 	TextDecoder_decode,
@@ -26,7 +27,8 @@ export async function rewriteBody(
 	handler: ScramjetFetchHandler,
 	request: ScramjetFetchRequest,
 	parsed: ScramjetFetchParsed,
-	response: BareResponse
+	response: BareResponse,
+	policy?: DocumentPolicy,
 ): Promise<BodyType> {
 	switch (parsed.destination) {
 		case "iframe":
@@ -36,7 +38,7 @@ export async function rewriteBody(
 				const bytes = new _Uint8Array(buf);
 				const encoding = sniffEncoding(
 					bytes,
-					response.headers.get("content-type")
+					response.headers.get("content-type"),
 				);
 				const htmlContent = new _TextDecoder(encoding).decode(bytes);
 
@@ -46,6 +48,7 @@ export async function rewriteBody(
 					source: parsed.url.href,
 					headers: response.rawHeaders,
 					referrer: documentReferrer(parsed),
+					...(policy ? { policy } : {}),
 				});
 			} else {
 				return response.body;
@@ -54,8 +57,13 @@ export async function rewriteBody(
 			// do not attempt to rewrite a 404 response
 			if (response.ok) {
 				const ct = response.headers.get("content-type");
-				// don't rewrite invalid module scripts when the server declares a non-JS type
-				if (parsed.isModule && ct && !isJavascriptMimeType(ct)) {
+				const realm = flagEnabled("realmExecution", handler.context);
+				// don't rewrite invalid module scripts when the server declares a non-JS type.
+				// A realm never does this: the type the url was tagged with is what the page
+				// asked for when it set src, and the element can be made a classic script
+				// afterwards. The browser then runs the body whatever its type, so the body
+				// has to be a stub. A module load of it is still refused for the type
+				if (!realm && parsed.isModule && ct && !isJavascriptMimeType(ct)) {
 					return response.body;
 				}
 
@@ -64,10 +72,10 @@ export async function rewriteBody(
 					response.url,
 					handler.context,
 					parsed.meta,
-					parsed.isModule
+					parsed.isModule,
 				);
 
-				if (flagEnabled("debugSourceURL", handler.context)) {
+				if (!realm && flagEnabled("debugSourceURL", handler.context)) {
 					if (typeof rewritten !== "string") {
 						rewritten = TextDecoder_decode(rewritten);
 					}
@@ -87,7 +95,7 @@ export async function rewriteBody(
 				response.url,
 				handler.context,
 				parsed.meta,
-				parsed.isModule
+				parsed.isModule,
 			);
 		default:
 			return response.body;

@@ -19,6 +19,7 @@ export const versionInfo: ScramjetVersionInfo = {
 };
 
 export { defaultConfig, defaultConfigDev } from "./config";
+export { realmDocumentEventType } from "@rewriters/realm";
 
 // the full builds rewrite script text met inside HTML and URLs with the wasm
 // rewriter; a runtime built without it leaves script text as it is
@@ -32,7 +33,7 @@ registerProviders({
 			isModule,
 			undefined,
 			handlerPrelude ?? "",
-			functionBody ?? false
+			functionBody ?? false,
 		),
 });
 

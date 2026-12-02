@@ -51,7 +51,25 @@ export type ScramjetFlags = {
 	debugSourceURL: boolean;
 	incumbency: IncumbencyMode;
 	encapsulateWorkers: boolean;
+	/**
+	 * Run page scripts in an embedder-provided realm instead of rewriting them.
+	 * Script text is replaced by stubs that pass it to the realm as the detail of
+	 * a DOM event named by `ScramjetConfig.realm`, the page-facing `$scramjet*`
+	 * helpers are not installed, and a config without a realm is an error rather
+	 * than a fallback to rewriting.
+	 */
+	realmExecution: boolean;
 };
+
+/**
+ * How a document reaches the embedder's realm while `realmExecution` is on.
+ * The embedder listens for `eventType` on each document in the capture phase,
+ * cancels the event it takes, and runs the script the event's detail carries.
+ */
+export interface ScramjetRealmConfig {
+	/** The event type stubs dispatch. Keep it unguessable and never show it to the page */
+	eventType: string;
+}
 
 export interface ScramjetConfig {
 	globals: {
@@ -74,6 +92,8 @@ export interface ScramjetConfig {
 	};
 	flags: ScramjetFlags;
 	maskedfiles: string[];
+	/** Required while the `realmExecution` flag is on */
+	realm?: ScramjetRealmConfig;
 	/**
 	 * The names this build gives its globals and injected attribute, so code
 	 * an embedder generates (an inject bootstrap, a worker prelude) reaches the
@@ -91,10 +111,8 @@ export interface ScramjetConfig {
 /**
  * The config for Scramjet initialization.
  */
-export interface ScramjetInitConfig extends Omit<
-	ScramjetConfig,
-	"codec" | "flags"
-> {
+export interface ScramjetInitConfig
+	extends Omit<ScramjetConfig, "codec" | "flags"> {
 	flags: Partial<ScramjetFlags>;
 	codec: {
 		encode: (url: string) => string;

@@ -68,7 +68,42 @@ export type {
 } from "@/shared/storage";
 export { ScramjetStorageJar } from "@/shared/storage";
 export { createStorageObject } from "@/shared/storage-object";
-export { rewriteHtml, rewriteSrcset, type HtmlContext } from "@rewriters/html";
+export {
+	IncrementalHtmlRewriter,
+	rewriteHtml,
+	rewriteSrcset,
+	unrewriteHtml,
+	isEventHandlerAttribute,
+	type HtmlContext,
+} from "@rewriters/html";
+// Realm mode, for an embedder whose pages run their scripts in a realm of its own: the stubs
+// that stand in for page script, the policy a document that holds them is sent with, and the
+// javascript: URL handling that keeps their code out of the document's realm
+export {
+	createRealmHandlerStub,
+	createRealmStub,
+	decodeJavascriptUrlBody,
+	embedText,
+	isRealmStub,
+	parseRealmStub,
+	readRealmStubSource,
+	realmDocumentEventType,
+	REALM_INERT_JAVASCRIPT_URL,
+	REALM_NO_LISTENER_MESSAGE,
+	unstubText,
+	type ParsedRealmStub,
+	type RealmScriptDetail,
+	type RealmScriptKind,
+} from "@rewriters/realm";
+export {
+	createDocumentPolicy,
+	documentPolicyHeader,
+	handlerHash,
+	sha256,
+	trustedTypesPolicyName,
+	type DocumentPolicy,
+} from "@rewriters/policy";
+export { isJavascriptUrl, parserReadableUrl } from "@rewriters/javascript-url";
 /**
  * The tree the HTML rewriter's hooks hand a plugin: Scramjet's own parser's
  * nodes, whose child lists and attribute records have no prototype. A plugin
@@ -110,6 +145,12 @@ export { CookieJar, type Cookie } from "@/shared/cookie";
 export type * from "./types";
 export type * from "@/plugins/types";
 
-export { identityName, runtimeIdentity } from "@/runtime-identity";
+export {
+	identityName,
+	internalAttributePrefix,
+	internalMirrorAttribute,
+	logicalMirrorAttribute,
+	runtimeIdentity,
+} from "@/runtime-identity";
 export { IDENTITY_NAMES, type IdentityName } from "@/runtime-identity-names";
 export type { CodeRewriterHooks } from "@/shared";

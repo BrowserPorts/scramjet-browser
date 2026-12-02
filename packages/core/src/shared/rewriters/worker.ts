@@ -1,7 +1,7 @@
 import { flagEnabled, ScramjetContext } from "@/shared";
 import { rewriteJs } from "@rewriters/js";
 import { URLMeta } from "@rewriters/url";
-import { TextDecoder_decode } from "@/shared/snapshot";
+import { Error, TextDecoder_decode } from "@/shared/snapshot";
 import { base64Encode } from "@/shared/util";
 import { rewriteInjectedJs } from "./injected";
 
@@ -10,8 +10,15 @@ export function rewriteWorkers(
 	url: string,
 	context: ScramjetContext,
 	meta: URLMeta,
-	isModule: boolean
+	isModule: boolean,
 ) {
+	// The worker's own client would read the same realmExecution flag and skip the
+	// helpers a rewritten worker script calls, and the embedder runs workers in a
+	// guest worker realm instead, so a native worker must never run here.
+	if (flagEnabled("realmExecution", context)) {
+		throw new Error("workers are not supported while realmExecution is on");
+	}
+
 	const script = (script: string) => {
 		if (isModule) {
 			return `import "${script}"\n`;
@@ -22,10 +29,19 @@ export function rewriteWorkers(
 		`data:text/javascript;charset=utf-8;base64,${base64Encode(script)}`;
 	// a plugin's worker prelude runs before any of scramjet's worker runtime
 	// does, so what it installs is in place before the runtime's imports
-	const prelude = rewriteInjectedJs("", "workerPrelude", context, meta, isModule);
+	const prelude = rewriteInjectedJs(
+		"",
+		"workerPrelude",
+		context,
+		meta,
+		isModule,
+	);
 	let str = prelude ? script(b64(prelude)) : "";
-	str += context.interface.getWorkerInjectScripts(meta, isModule, script, (source) =>
-		rewriteInjectedJs(source, "worker", context, meta, isModule)
+	str += context.interface.getWorkerInjectScripts(
+		meta,
+		isModule,
+		script,
+		(source) => rewriteInjectedJs(source, "worker", context, meta, isModule),
 	);
 
 	let rewritten = rewriteJs(js, url, context, meta, isModule);

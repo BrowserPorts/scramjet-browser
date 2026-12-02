@@ -46,6 +46,7 @@ export const IDENTITY_NAMES = [
 	"$scramjet$data",
 	"$scramjet$messagetype",
 	"$scramjet$origin",
+	"$scramjet$source",
 	"$scramjet$target",
 	// symbol descriptions
 	"scramjet client global",

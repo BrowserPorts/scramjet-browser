@@ -24,7 +24,7 @@ export type BooleanFlag = {
  */
 export function flagValue<K extends keyof ScramjetFlags>(
 	flag: K,
-	context: ScramjetContext
+	context: ScramjetContext,
 ): ScramjetFlags[K] {
 	return context.config.flags[flag];
 }
@@ -36,7 +36,7 @@ export function flagValue<K extends keyof ScramjetFlags>(
  */
 export function flagEnabled(
 	flag: BooleanFlag,
-	context: ScramjetContext
+	context: ScramjetContext,
 ): boolean {
 	return flagValue(flag, context);
 }
@@ -53,13 +53,13 @@ export type ScramjetInterface = {
 		root: Document,
 		htmlcontext: HtmlContext,
 		script: (src: string) => Element,
-		transform?: (source: string) => string
+		transform?: (source: string) => string,
 	): Element[];
 	getWorkerInjectScripts?(
 		meta: URLMeta,
 		isModule: boolean,
 		script: (src: string) => string,
-		transform?: (source: string) => string
+		transform?: (source: string) => string,
 	): string;
 };
 
@@ -74,6 +74,12 @@ export type ScramjetContext = {
 	 */
 	codec?: UrlCodec;
 	cookieJar: CookieStore;
+	/**
+	 * The nonce of the content security policy the document was sent with in
+	 * realm mode. The client stamps it on the scripts it stubs after the
+	 * document loads, and the rewriter on the ones in markup it rewrites there.
+	 */
+	nonce?: string;
 	hooks?: {
 		rewriter: {
 			html: TapInstance<HtmlRewriterHooks>;

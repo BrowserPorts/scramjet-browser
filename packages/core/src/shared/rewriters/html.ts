@@ -13,6 +13,7 @@ import {
 	Element,
 	ElementType,
 	Parser,
+	Text,
 	parseDocument,
 	render,
 } from "@/shared/htmlparser";
@@ -21,6 +22,8 @@ import { URLMeta, frozenBaseUrl, rewriteUrl } from "@rewriters/url";
 import { rewriteCss, unrewriteCss } from "@rewriters/css";
 import { rewriteInjectedJs } from "@rewriters/injected";
 import { rewriteImportMap } from "@rewriters/importmap";
+import type { DocumentPolicy } from "@rewriters/policy";
+import { scriptTextRewriter } from "@rewriters/script-text";
 import { ScramjetContext } from "@/shared";
 import { htmlRules } from "@/shared/htmlRules";
 import { base64Decode, bytesToBase64 } from "@/shared/util";
@@ -32,9 +35,15 @@ import {
 	Performance_now,
 	Object_getOwnPropertyDescriptor,
 	Object_keys,
+	TextDecoder_decode,
 	TextEncoder_encode,
 	Array_indexOf,
+	Array_push,
+	Array_splice,
+	String_charCodeAt,
 	String_slice,
+	String_startsWith,
+	String_substring,
 	String_toLowerCase,
 	String_trim,
 	_URL,
@@ -132,7 +141,127 @@ export type HtmlContext = {
 	 * proxy served. Documents it never saw, like srcdoc, have none.
 	 */
 	referrer?: string;
+	/**
+	 * The content security policy this response gets in realm mode. The scripts
+	 * the rewriter stubs or injects carry its nonce, and it lists the hashes of
+	 * the event handler stubs, so the browser refuses any script the rewriter
+	 * did not account for.
+	 */
+	policy?: DocumentPolicy;
+	/**
+	 * Markup parsed as a fragment (`innerHTML`, `createContextualFragment`,
+	 * shadow roots): inert until inserted, so it never gets the document's nonce.
+	 */
+	fragment?: boolean;
+	/**
+	 * Markup parsed into a new, disconnected document (`DOMParser`,
+	 * `Document.parseHTMLUnsafe`): scripts there never run, so no nonce is stamped.
+	 */
+	newDocument?: boolean;
 };
+
+/**
+ * The nonce the scripts this markup keeps must carry for the browser to run
+ * them, or undefined when none should. A response gets its own policy and
+ * nonce. Markup the client rewrites after load uses the document's, but only
+ * where the browser can run its scripts: fragments and documents parsed apart
+ * from the page never run theirs, and stamping them would put the nonce in
+ * markup the page can read back.
+ */
+function markupNonce(
+	context: ScramjetContext,
+	htmlcontext: HtmlContext,
+): string | undefined {
+	if (htmlcontext.policy) return htmlcontext.policy.nonce;
+	if (htmlcontext.fragment === true || htmlcontext.newDocument === true) {
+		return undefined;
+	}
+	return context.nonce;
+}
+
+/** Whether a rewritten script src points back at the proxy, whose answer for a script is a stub */
+function isProxiedSrc(src: string, context: ScramjetContext): boolean {
+	if (context.codec) return context.codec.decode(src) !== null;
+	return String_startsWith(src, context.prefix.href);
+}
+
+/** Whether `rel`, an ASCII-whitespace-separated token list, holds `token` */
+function hasRelToken(rel: string, token: string): boolean {
+	const lower = String_toLowerCase(rel);
+	let start = 0;
+	for (let i = 0; i <= lower.length; i++) {
+		const c = i < lower.length ? String_charCodeAt(lower, i) : 0x20;
+		if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d) {
+			if (i > start && String_substring(lower, start, i) === token) return true;
+			start = i + 1;
+		}
+	}
+	return false;
+}
+
+/** Whether a link element preloads a script, as a module or as a classic one */
+function isScriptPreloadLink(attribs: Record<string, string>): boolean {
+	const rel = attribs.rel ?? "";
+	if (hasRelToken(rel, "modulepreload")) return true;
+	return (
+		hasRelToken(rel, "preload") &&
+		String_toLowerCase(attribs.as ?? "") === "script"
+	);
+}
+
+/**
+ * The text a script or style element holds, the way a browser counts it: the
+ * data of its Text children, in order. A comment or element between them is not
+ * part of it, so the first child cannot stand for the whole (an SVG script can
+ * start with a comment).
+ */
+function elementText(node: Element | CDATA): string {
+	let text = "";
+	for (let i = 0; i < node.children.length; i++) {
+		const child = node.children[i];
+		if (child.type === ElementType.Text) text += child.data;
+		else if (child.type === ElementType.CDATA) text += elementText(child);
+	}
+	return text;
+}
+
+function elementHasText(node: Element): boolean {
+	for (let i = 0; i < node.children.length; i++) {
+		const child = node.children[i];
+		if (child.type === ElementType.Text || child.type === ElementType.CDATA) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Makes `text` the only text the element holds, in the place its first text
+ * was. Text left beside it would run or apply as the page wrote it, past the
+ * rewrite and, for a script, under the nonce the rewritten text earns. Comments
+ * and elements between the text stay where they were.
+ */
+function setElementText(node: Element, text: string) {
+	const replacement = new Text(text);
+	replacement.parent = node;
+	const kept: ChildNode[] = [];
+	let placed = false;
+	for (let i = 0; i < node.children.length; i++) {
+		const child = node.children[i];
+		if (child.type === ElementType.Text || child.type === ElementType.CDATA) {
+			if (!placed) {
+				Array_push(kept, replacement);
+				placed = true;
+			}
+			continue;
+		}
+		Array_push(kept, child);
+	}
+	Array_splice(node.children, 0, node.children.length);
+	for (let i = 0; i < kept.length; i++) {
+		Array_push(node.children, kept[i]);
+	}
+}
 
 export class IncrementalHtmlRewriter {
 	private readonly builder = new DomBuilder();
@@ -148,6 +277,7 @@ export class IncrementalHtmlRewriter {
 		private readonly meta: URLMeta,
 		private readonly htmlcontext: HtmlContext,
 	) {
+		if (htmlcontext.policy) htmlcontext.policy.rewritten = true;
 		this.parser = new Parser(this.builder, {
 			startingForeignContext: htmlcontext.foreignContext,
 			xmlMode: htmlcontext.xmlMode,
@@ -247,6 +377,7 @@ function rewriteHtmlInner(
 	if (typeof html !== "string") {
 		html = render(html);
 	}
+	if (htmlcontext.policy) htmlcontext.policy.rewritten = true;
 
 	const root = parseDocument(html, {
 		startingForeignContext: htmlcontext.foreignContext,
@@ -269,7 +400,9 @@ function rewriteHtmlInner(
 		root,
 		context,
 		meta,
+		htmlcontext,
 		htmlcontext.originalAttributes !== false,
+		false,
 	);
 
 	let htmlRoot: Element | undefined;
@@ -330,8 +463,13 @@ function rewriteHtmlInner(
 	const isQuirky = detectQuirks();
 
 	if (htmlcontext.loadScripts) {
+		const injectedNonce = markupNonce(context, htmlcontext);
 		const script = (src: string) =>
-			new Element("script", { src, [injectedAttribute]: "true" });
+			new Element("script", {
+				src,
+				[injectedAttribute]: "true",
+				...(injectedNonce === undefined ? {} : { nonce: injectedNonce }),
+			});
 		const injectScripts = context.interface.getInjectScripts(
 			meta,
 			root,
@@ -441,13 +579,21 @@ export function unrewriteHtml(
 	function traverse(node: AnyNode) {
 		if (node.type === ElementType.Tag) {
 			const { attribs } = node;
+			// A nonce on an element the page never gave one is the document's own,
+			// which the page must not read back
+			if (!(internalMirrorAttribute("nonce") in attribs)) delete attribs.nonce;
 			const keys = Object_keys(attribs);
 			for (let index = 0; index < keys.length; index++) {
 				const key = keys[index];
 				const lower = String_toLowerCase(key);
 				if (lower === SCRIPT_SOURCE_ATTRIBUTE) {
-					const child = node.children[0];
-					if (child && "data" in child) child.data = base64Decode(attribs[key]);
+					for (let i = 0; i < node.children.length; i++) {
+						const child = node.children[i];
+						if (child.type === ElementType.Text) {
+							child.data = base64Decode(attribs[key]);
+							break;
+						}
+					}
 					delete attribs[key];
 					continue;
 				}
@@ -532,7 +678,9 @@ function traverseParsedHtml(
 	node: AnyNode,
 	context: ScramjetContext,
 	meta: URLMeta,
+	htmlcontext: HtmlContext,
 	mirrors = true,
+	inTemplate = false,
 ): AnyNode {
 	const htmlHooks = context.hooks?.rewriter.html;
 	if (node.type !== ElementType.Tag) {
@@ -552,7 +700,9 @@ function traverseParsedHtml(
 			);
 			node.data = props.text;
 		}
-		if ("children" in node) traverseChildren(node, context, meta, mirrors);
+		if ("children" in node) {
+			traverseChildren(node, context, meta, htmlcontext, mirrors, inTemplate);
+		}
 
 		return node;
 	}
@@ -563,6 +713,14 @@ function traverseParsedHtml(
 	if (node.name === "base" && attribs.href !== undefined) {
 		adoptBaseElement(attribs.href, meta);
 	}
+
+	// A document inside this one (srcdoc) is under the same policy, so its
+	// scripts take the same nonce
+	const policyNonce = htmlcontext.policy?.nonce;
+	const ruleContext =
+		policyNonce !== undefined && policyNonce !== context.nonce
+			? { ...context, nonce: policyNonce }
+			: context;
 
 	for (let ruleIndex = 0; ruleIndex < htmlRules.length; ruleIndex++) {
 		const rule = htmlRules[ruleIndex];
@@ -578,7 +736,7 @@ function traverseParsedHtml(
 				const value = attribs[attr];
 				const v = rule.fn(
 					value,
-					context,
+					ruleContext,
 					meta,
 					(name) => attribs[name] || null,
 				);
@@ -600,20 +758,15 @@ function traverseParsedHtml(
 		}
 	}
 	// without the script rewriter, script text stays as the page wrote it
-	const rewriteJs = providers().rewriteJs;
+	const rewriteJs = scriptTextRewriter(context);
+	const realm = flagEnabled("realmExecution", context);
 	const attrKeys = rewriteJs ? Object_keys(attribs) : [];
 	for (let index = 0; index < attrKeys.length; index++) {
 		const attr = attrKeys[index];
-		const isHandler = providers().isEventHandlerAttribute;
-		if (
-			isHandler
-				? isHandler(attr)
-				: attr[0] === "o" &&
-					attr[1] === "n" &&
-					Array_indexOf(eventAttributes, attr) !== -1
-		) {
+		if (isEventHandlerAttribute(attr)) {
 			const value = attribs[attr];
-			if (mirrors) attribs[internalMirrorAttribute(attr)] = value;
+			// A handler stub holds no source, so the realm reads it back from here
+			if (mirrors || realm) attribs[internalMirrorAttribute(attr)] = value;
 			attribs[attr] = rewriteJs!(
 				value,
 				`(inline ${attr} on element)`,
@@ -626,31 +779,35 @@ function traverseParsedHtml(
 		}
 	}
 
-	const text = node.children[0];
-	const hasText = text !== undefined && text.type === ElementType.Text;
-
-	if (node.name === "style" && hasText)
-		text.data = rewriteCss(text.data, context, meta);
+	if (node.name === "style" && elementHasText(node)) {
+		setElementText(node, rewriteCss(elementText(node), context, meta));
+	}
 
 	if (
 		node.name === "script" &&
 		attribs.type !== undefined &&
 		String_toLowerCase(attribs.type) === "importmap" &&
-		hasText
+		elementHasText(node)
 	) {
+		const json = elementText(node);
 		// the page reads its own map back, and the client resolves `import()`
 		// against it - both from the source, not the rewritten map
 		if (mirrors)
 			attribs[SCRIPT_SOURCE_ATTRIBUTE] = bytesToBase64(
-				TextEncoder_encode(text.data),
+				TextEncoder_encode(json),
 			);
 		try {
-			text.data = rewriteImportMap(text.data, context, meta);
+			setElementText(node, rewriteImportMap(json, context, meta));
+			// An import map is script as far as the browser's policy goes
+			const mapNonce = inTemplate
+				? undefined
+				: markupNonce(context, htmlcontext);
+			if (mapNonce !== undefined) attribs.nonce = mapNonce;
 		} catch (e) {
 			dbg.error("Failed to parse importmap JSON:", e);
 		}
 	}
-	if (rewriteJs && node.name === "script" && hasText) {
+	if (rewriteJs && node.name === "script" && elementHasText(node)) {
 		const scriptBlockType = getScriptBlockTypeString(
 			"type" in attribs ? attribs.type : undefined,
 			"language" in attribs ? attribs.language : undefined,
@@ -658,27 +815,87 @@ function traverseParsedHtml(
 			"language" in attribs,
 		);
 		if (isScriptType(scriptBlockType)) {
-			const js = text.data;
+			const js = elementText(node);
 			const module = isModuleScriptType(scriptBlockType);
 			if (mirrors)
 				attribs[SCRIPT_SOURCE_ATTRIBUTE] = bytesToBase64(
 					TextEncoder_encode(js),
 				);
-			text.data = rewriteJs(
+			const rewritten = rewriteJs(
 				js,
 				"(inline script element)",
 				context,
 				meta,
 				module,
-			) as string;
+			);
+			setElementText(
+				node,
+				typeof rewritten === "string"
+					? rewritten
+					: TextDecoder_decode(rewritten),
+			);
+			// Only a script this function accounted for carries the nonce, so one it
+			// misread is refused by the browser
+			const inlineNonce = inTemplate
+				? undefined
+				: markupNonce(context, htmlcontext);
+			if (inlineNonce !== undefined) attribs.nonce = inlineNonce;
 		}
+	}
+
+	// Inert template content is not run where it is. A script there that held the
+	// nonce would admit whatever text the page gave it after cloning it into the
+	// document, and the nonce would be readable from the template's attributes,
+	// which are not hidden while the content is detached. It is stubbed, and the
+	// client gives it the nonce when the page inserts it.
+	const externalNonce = inTemplate
+		? undefined
+		: markupNonce(context, htmlcontext);
+	if (externalNonce !== undefined && node.name === "script") {
+		const scriptUrl = attribs.src ?? attribs.href ?? attribs["xlink:href"];
+		if (
+			scriptUrl !== undefined &&
+			isScriptType(
+				getScriptBlockTypeString(
+					"type" in attribs ? attribs.type : undefined,
+					"language" in attribs ? attribs.language : undefined,
+					"type" in attribs,
+					"language" in attribs,
+				),
+			) &&
+			isProxiedSrc(scriptUrl, context)
+		) {
+			// The response for this src is a stub, so the script may run. A src that
+			// did not go through the proxy would load the page's own script as it is
+			attribs.nonce = externalNonce;
+		}
+	}
+
+	// A link that preloads a script is held to the script policy too. The
+	// response for it is a stub, which runs nothing, so the link carries the
+	// nonce when its href went through the proxy
+	if (
+		externalNonce !== undefined &&
+		node.name === "link" &&
+		attribs.href !== undefined &&
+		isScriptPreloadLink(attribs) &&
+		isProxiedSrc(attribs.href, context)
+	) {
+		attribs.nonce = externalNonce;
 	}
 
 	// plugins see an element once scramjet has rewritten it, before its children
 	if (htmlHooks)
 		Tap.dispatchSync(htmlHooks.element, { element: node, meta }, {});
 
-	traverseChildren(node, context, meta, mirrors);
+	traverseChildren(
+		node,
+		context,
+		meta,
+		htmlcontext,
+		mirrors,
+		inTemplate || node.name === "template",
+	);
 
 	return node;
 }
@@ -687,11 +904,20 @@ function traverseChildren(
 	node: Document | Element | CDATA,
 	context: ScramjetContext,
 	meta: URLMeta,
+	htmlcontext: HtmlContext,
 	mirrors: boolean,
+	inTemplate: boolean,
 ) {
 	for (let index = 0; index < node.children.length; index++) {
 		const child = node.children[index];
-		const rewritten = traverseParsedHtml(child, context, meta, mirrors);
+		const rewritten = traverseParsedHtml(
+			child,
+			context,
+			meta,
+			htmlcontext,
+			mirrors,
+			inTemplate,
+		);
 		if (rewritten !== child) node.replaceChild(index, rewritten as ChildNode);
 	}
 }
@@ -791,6 +1017,17 @@ export function eventHandlerPrelude(
 	const standin = context.config.globals.standinfn;
 
 	return `if((event=${standin}(event))===${standin})return;`;
+}
+
+/** Whether a lowercase attribute name is an event handler content attribute */
+export function isEventHandlerAttribute(name: string): boolean {
+	const isHandler = providers().isEventHandlerAttribute;
+	if (isHandler) return isHandler(name);
+	return (
+		name[0] === "o" &&
+		name[1] === "n" &&
+		Array_indexOf(eventAttributes, name) !== -1
+	);
 }
 
 export const eventAttributes = [

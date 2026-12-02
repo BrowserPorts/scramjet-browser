@@ -36,6 +36,7 @@ export const defaultConfig: ScramjetConfig = {
 		encapsulateWorkers: true,
 		debugSourceURL: false,
 		incumbency: pstAvailable ? "pst" : "lazystamp",
+		realmExecution: false,
 	},
 	maskedfiles: [],
 	identity: runtimeIdentity,
