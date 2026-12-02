@@ -7,7 +7,7 @@ import {
 } from "@/shared/snapshot";
 
 export const enabled = (client: ScramjetClient) =>
-	client.flagEnabled("captureErrors");
+	client.flagEnabled("captureErrors") && !client.flagEnabled("realmExecution");
 export function argdbg(arg, recurse = []) {
 	switch (typeof arg) {
 		case "string":

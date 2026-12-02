@@ -164,7 +164,7 @@ export class TextLayer {
 			type,
 			language,
 			type !== null,
-			language !== null
+			language !== null,
 		);
 	}
 
@@ -192,7 +192,7 @@ export class TextLayer {
 					client.context,
 					client.meta,
 					module,
-					client
+					client,
 				) as string;
 		}
 
@@ -265,10 +265,16 @@ export class TextLayer {
 		if (known !== undefined) return known;
 
 		const owner = this.parent(node);
-		if (!owner) return this.rawData(node);
+		if (!owner) {
+			const raw = this.rawData(node);
+			return this.client.realm ? this.client.realm.unstub(raw) : raw;
+		}
 
 		const what = this.kind(owner);
-		if (what === null) return this.rawData(node);
+		if (what === null) {
+			const raw = this.rawData(node);
+			return this.client.realm ? this.client.realm.unstub(raw) : raw;
+		}
 
 		if (what === "script") {
 			// the attribute carries the source of the *whole* element, so it only
@@ -282,7 +288,8 @@ export class TextLayer {
 				}
 			}
 
-			return this.rawData(node);
+			const raw = this.rawData(node);
+			return this.client.realm ? this.client.realm.unstub(raw) : raw;
 		}
 
 		// a style has nowhere to keep its source, so the un-rewriter is what
@@ -307,7 +314,7 @@ export class TextLayer {
 			this.attrs.raw.set(
 				element,
 				SCRIPT_SOURCE_ATTRIBUTE,
-				bytesToBase64(TextEncoder_encode(text))
+				bytesToBase64(TextEncoder_encode(text)),
 			);
 		} else {
 			// the text is not rewritten, so there is nothing to recover and a
@@ -352,6 +359,18 @@ export class TextLayer {
 		// it has to get the page's source back, not the rewritten one
 		this.recordSource(element, text);
 
+		if (this.client.realm && this.kind(element) === "script") {
+			const realm = this.client.realm;
+			// Every script text write in realm mode goes through `HTMLScriptElement.text`
+			// with TrustedScript so Chrome records it as trusted, under a scoped nonce
+			realm.withTextNonce(element, () => {
+				realm.writeScriptText(element, rewritten);
+			});
+			const first = this.firstChild(element);
+			if (first) this.sources.set(first as CharacterData, text);
+			return;
+		}
+
 		// the later nodes are emptied *first*. every one of these writes is a
 		// children-changed, and a connected script that has not run yet is
 		// prepared on each of them - so the last state the element passes through
@@ -375,7 +394,7 @@ export class TextLayer {
 	 */
 	private syncStyleByNode(
 		children: CharacterData[],
-		rewrite: (text: string) => string
+		rewrite: (text: string) => string,
 	): boolean {
 		const texts: string[] = [];
 		for (let i = 0; i < children.length; i++) {
@@ -436,7 +455,7 @@ export class TextLayer {
 	 */
 	registeredImportMaps(document: Document): string[] {
 		const found: NodeListOf<Element> = new this.client.native.Document(
-			document
+			document,
 		).querySelectorAll("script[type=importmap i]");
 		for (let i = 0; i < found.length; i++) this.noteImportMap(found[i]);
 
@@ -458,9 +477,15 @@ export class TextLayer {
 		// answers for it
 		this.recordSource(element, text);
 
-		new this.client.native.Node(element).textContent = rewrite
-			? rewrite(text)
-			: text;
+		const next = rewrite ? rewrite(text) : text;
+		if (this.client.realm && this.kind(element) === "script") {
+			const realm = this.client.realm;
+			realm.withTextNonce(element, () => {
+				realm.writeScriptText(element, next);
+			});
+		} else {
+			new this.client.native.Node(element).textContent = next;
+		}
 
 		const child = this.firstChild(element);
 		if (child) this.sources.set(child as CharacterData, text);
@@ -789,6 +814,12 @@ export class TextLayer {
 		const nElement = new this.client.native.Node(element);
 		if (!nElement.isConnected) return;
 
+		if (this.client.realm) {
+			// In realm mode `sync` already wrote the trusted stub via
+			// `HTMLScriptElement.text` under the scoped nonce, which prepared it
+			return;
+		}
+
 		const probe = this.createText(element, "");
 		nElement.appendChild(probe);
 		nElement.removeChild(probe);
@@ -811,7 +842,7 @@ export class TextLayer {
 	 */
 	private insertion(
 		parent: Node | null,
-		nodes: readonly unknown[]
+		nodes: readonly unknown[],
 	): InsertionCommit | null {
 		const target = this.asElement(parent);
 		const into = target ? this.kind(target) : null;
@@ -899,7 +930,7 @@ export class TextLayer {
 	around<T>(
 		parent: Node | null,
 		nodes: readonly unknown[],
-		insert: () => T
+		insert: () => T,
 	): T {
 		const commit = this.insertion(parent, nodes);
 		if (!commit) return insert();
@@ -928,7 +959,7 @@ export class TextLayer {
 			parent,
 			[node],
 			(): Text =>
-				new this.client.native.Node(parent).insertBefore(node, reference)
+				new this.client.native.Node(parent).insertBefore(node, reference),
 		);
 	}
 

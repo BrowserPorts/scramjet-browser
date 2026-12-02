@@ -11,6 +11,7 @@
  */
 
 import { ScramjetClient } from "@client/index";
+import { hasClient } from "@client/clients";
 import { Arguments, Returns, Type } from "@client/webidl";
 import { SCRAMJETCLIENT } from "@/symbols";
 
@@ -26,7 +27,13 @@ export default function (client: ScramjetClient, self: Self) {
 		if (!realwin) return realwin;
 
 		try {
-			if (!(SCRAMJETCLIENT in realwin)) {
+			// Reading `document` throws for a cross-origin window before we attempt to hook it
+			void realwin.document;
+			if (
+				!hasClient(realwin) &&
+				!client.box.globals.has(realwin as Self) &&
+				(client.realm !== null || !(SCRAMJETCLIENT in realwin))
+			) {
 				client.init.hookSubcontext(realwin as Self, frame as HTMLIFrameElement);
 			}
 		} catch {
@@ -40,7 +47,7 @@ export default function (client: ScramjetClient, self: Self) {
 	const contentDocument = (
 		realwin: Window | null,
 		frame: HTMLElement,
-		native: Document | null
+		native: Document | null,
 	): Document | null => {
 		if (!hook(realwin, frame)) return native;
 
@@ -51,72 +58,8 @@ export default function (client: ScramjetClient, self: Self) {
 		}
 	};
 
-	client.Intercept(class extends HTMLIFrameElement {
-		@Type("WindowProxy?")
-		get contentWindow(): Window | null {
-			return hook(super.contentWindow, this);
-		}
-
-		@Type("Document?")
-		get contentDocument(): Document | null {
-			return contentDocument(super.contentWindow, this, super.contentDocument);
-		}
-
-		@Arguments()
-		@Returns("Document?")
-		getSVGDocument(): Document | null {
-			// the native answers whether the child is an SVG document at all; the
-			// document it hands back is the raw one, so the hooked one is returned
-			// in its place
-			if (!super.getSVGDocument()) return null;
-
-			// through the same steps as the `contentDocument` getter above, not
-			// through `this.contentDocument`, which the page can shadow
-			return contentDocument(super.contentWindow, this, super.contentDocument);
-		}
-	});
-
-	client.Intercept(class extends HTMLObjectElement {
-		@Type("WindowProxy?")
-		get contentWindow(): Window | null {
-			return hook(super.contentWindow, this);
-		}
-
-		@Type("Document?")
-		get contentDocument(): Document | null {
-			return contentDocument(super.contentWindow, this, super.contentDocument);
-		}
-
-		@Arguments()
-		@Returns("Document?")
-		getSVGDocument(): Document | null {
-			if (!super.getSVGDocument()) return null;
-
-			// through the same steps as the `contentDocument` getter above, not
-			// through `this.contentDocument`, which the page can shadow
-			return contentDocument(super.contentWindow, this, super.contentDocument);
-		}
-	});
-
-	// an embed has no contentWindow or contentDocument of its own - only the
-	// SVG accessor, which reaches the same document
-	client.Intercept(class extends HTMLEmbedElement {
-		@Arguments()
-		@Returns("Document?")
-		getSVGDocument(): Document | null {
-			const document = super.getSVGDocument();
-			if (!document) return null;
-
-			const view = document.defaultView;
-			if (!view) return document;
-			hook(view, this);
-
-			return view.document;
-		}
-	});
-
-	if ("HTMLFrameElement" in self) {
-		client.Intercept(class extends HTMLFrameElement {
+	client.Intercept(
+		class extends HTMLIFrameElement {
 			@Type("WindowProxy?")
 			get contentWindow(): Window | null {
 				return hook(super.contentWindow, this);
@@ -127,9 +70,97 @@ export default function (client: ScramjetClient, self: Self) {
 				return contentDocument(
 					super.contentWindow,
 					this,
-					super.contentDocument
+					super.contentDocument,
 				);
 			}
-		});
+
+			@Arguments()
+			@Returns("Document?")
+			getSVGDocument(): Document | null {
+				// the native answers whether the child is an SVG document at all; the
+				// document it hands back is the raw one, so the hooked one is returned
+				// in its place
+				if (!super.getSVGDocument()) return null;
+
+				// through the same steps as the `contentDocument` getter above, not
+				// through `this.contentDocument`, which the page can shadow
+				return contentDocument(
+					super.contentWindow,
+					this,
+					super.contentDocument,
+				);
+			}
+		},
+	);
+
+	client.Intercept(
+		class extends HTMLObjectElement {
+			@Type("WindowProxy?")
+			get contentWindow(): Window | null {
+				return hook(super.contentWindow, this);
+			}
+
+			@Type("Document?")
+			get contentDocument(): Document | null {
+				return contentDocument(
+					super.contentWindow,
+					this,
+					super.contentDocument,
+				);
+			}
+
+			@Arguments()
+			@Returns("Document?")
+			getSVGDocument(): Document | null {
+				if (!super.getSVGDocument()) return null;
+
+				// through the same steps as the `contentDocument` getter above, not
+				// through `this.contentDocument`, which the page can shadow
+				return contentDocument(
+					super.contentWindow,
+					this,
+					super.contentDocument,
+				);
+			}
+		},
+	);
+
+	// an embed has no contentWindow or contentDocument of its own - only the
+	// SVG accessor, which reaches the same document
+	client.Intercept(
+		class extends HTMLEmbedElement {
+			@Arguments()
+			@Returns("Document?")
+			getSVGDocument(): Document | null {
+				const document = super.getSVGDocument();
+				if (!document) return null;
+
+				const view = document.defaultView;
+				if (!view) return document;
+				hook(view, this);
+
+				return view.document;
+			}
+		},
+	);
+
+	if ("HTMLFrameElement" in self) {
+		client.Intercept(
+			class extends HTMLFrameElement {
+				@Type("WindowProxy?")
+				get contentWindow(): Window | null {
+					return hook(super.contentWindow, this);
+				}
+
+				@Type("Document?")
+				get contentDocument(): Document | null {
+					return contentDocument(
+						super.contentWindow,
+						this,
+						super.contentDocument,
+					);
+				}
+			},
+		);
 	}
 }

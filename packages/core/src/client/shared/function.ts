@@ -5,7 +5,7 @@ import { String } from "@/shared/snapshot";
 
 function rewriteFunction<T extends string, U extends "construct" | "apply">(
 	ctx: ProxyCtx<T, U>,
-	client: ScramjetClient
+	client: ScramjetClient,
 ) {
 	// CreateDynamicFunction converts arguments before the host CSP check, but
 	// parses them afterwards. Letting the native constructor parse first would
@@ -30,10 +30,15 @@ function rewriteFunction<T extends string, U extends "construct" | "apply">(
 		client.context,
 		client.meta,
 		false,
-		client
+		client,
 	);
 	ctx.return(ctx.fn(content)());
 }
+
+// The page's functions and string timers belong to its realm, and compiling text in this one
+// would need the 'unsafe-eval' that realm mode's policy withholds
+export const enabled = (client: ScramjetClient) =>
+	!client.flagEnabled("realmExecution");
 
 export default function (client: ScramjetClient, _self: Self) {
 	const handler: Proxy = {
@@ -52,7 +57,7 @@ export default function (client: ScramjetClient, _self: Self) {
 	const RawAsyncFunction = nWindow.eval("(async function () {})").constructor;
 	const RawGeneratorFunction = nWindow.eval("(function* () {})").constructor;
 	const RawAsyncGeneratorFunction = nWindow.eval(
-		"(async function* () {})"
+		"(async function* () {})",
 	).constructor;
 
 	client.RawProxy(RawFunction.prototype, "constructor", handler);

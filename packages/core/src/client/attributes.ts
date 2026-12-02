@@ -37,8 +37,8 @@ import type { ScramjetClient } from "@client/index";
 import { htmlRules } from "@/shared/htmlRules";
 import {
 	SCRIPT_SOURCE_ATTRIBUTE,
-	eventAttributes,
 	eventHandlerPrelude,
+	isEventHandlerAttribute,
 } from "@rewriters/html";
 import { rewriteJs } from "@rewriters/js";
 import {
@@ -101,7 +101,7 @@ export function localPart(qualifiedName: string): string {
  */
 export function ruleAttributeName(
 	namespace: string | null,
-	qualifiedName: string
+	qualifiedName: string,
 ): string | null {
 	if (namespace === null) return qualifiedName;
 	if (namespace === XLINK_NAMESPACE && localPart(qualifiedName) === "href") {
@@ -262,9 +262,23 @@ export class AttributeLayer {
 			: qualifiedName;
 	}
 
+	/**
+	 * Whether `qualifiedName` names a nonce Scramjet stamped on `element` in
+	 * realm mode, which the page must never read unless it gave the element one
+	 * of its own (recorded in the mirror).
+	 */
+	isStampedNonce(element: Element, qualifiedName: string): boolean {
+		return (
+			this.client.realm !== null &&
+			String_toLowerCase(qualifiedName) === "nonce" &&
+			!this.raw.has(element, mirrorAttributeName("nonce"))
+		);
+	}
+
 	/** The value the page should see, or null when the attribute is absent. */
 	get(element: Element, qualifiedName: string): string | null {
 		if (isInternalAttribute(qualifiedName)) return null;
+		if (this.isStampedNonce(element, qualifiedName)) return null;
 
 		const mirror = this.raw.get(element, mirrorAttributeName(qualifiedName));
 		if (mirror !== null) return mirror;
@@ -275,6 +289,7 @@ export class AttributeLayer {
 	/** Whether the page should see the attribute at all. */
 	has(element: Element, qualifiedName: string): boolean {
 		if (isInternalAttribute(qualifiedName)) return false;
+		if (this.isStampedNonce(element, qualifiedName)) return false;
 
 		return (
 			this.raw.has(element, qualifiedName) ||
@@ -303,14 +318,19 @@ export class AttributeLayer {
 
 			return (value) =>
 				rule.fn(value, client.context, client.meta, (other) =>
-					this.get(element, other)
+					this.get(element, other),
 				);
 		}
 
 		// an event handler content attribute is javascript, and the parser
 		// rewrites it. a page writing one through `setAttribute` has to reach the
 		// same rewriter, or the handler runs against the real globals
-		if (Array_indexOf(eventAttributes, name) !== -1) {
+		if (isEventHandlerAttribute(name)) {
+			if (client.realm) {
+				// The attribute carries the one trusted stub every handler shares, and
+				// the realm reads the page's source back from the mirror kept beside it
+				return () => client.realm!.trustedHandlerStub();
+			}
 			const prelude = this.isHtml(element)
 				? eventHandlerPrelude(client.context, tag, name)
 				: "";
@@ -324,7 +344,7 @@ export class AttributeLayer {
 					false,
 					client,
 					prelude,
-					true
+					true,
 				) as string;
 		}
 
@@ -335,7 +355,7 @@ export class AttributeLayer {
 	rewriterNS(
 		element: Element,
 		namespace: string | null,
-		qualifiedName: string
+		qualifiedName: string,
 	): AttributeRewriter | null {
 		const name = ruleAttributeName(namespace, qualifiedName);
 
@@ -440,7 +460,7 @@ export class AttributeLayer {
 		// a removal that checked for the real one first would leave that mirror
 		// to answer `getAttribute` forever
 		const node: Attr | null = new this.client.native.Element(
-			element
+			element,
 		).getAttributeNode(qualifiedName);
 		const mirror = this.raw.get(element, mirrorAttributeName(qualifiedName));
 		const standIn = this.standIn(element, qualifiedName);
@@ -466,7 +486,7 @@ export class AttributeLayer {
 		const node =
 			this.standIn(element, name) ??
 			new this.client.native.Element(element).getAttributeNode(
-				mirrorAttributeName(name)
+				mirrorAttributeName(name),
 			);
 		this.remove(element, name);
 
@@ -499,7 +519,7 @@ export class AttributeLayer {
 		element: Element,
 		name: string,
 		attr: Attr,
-		value: string | null
+		value: string | null,
 	) {
 		this.standIns.get(element)?.delete(name);
 		this.standInOwners.delete(attr);
@@ -532,7 +552,7 @@ export class AttributeLayer {
 		element: Element,
 		name: string,
 		oldValue: string | null,
-		newValue: string | null
+		newValue: string | null,
 	) {
 		const client = this.client;
 		const registry = client.global.customElements as
@@ -544,7 +564,7 @@ export class AttributeLayer {
 		let definition: CustomElementConstructor | undefined;
 		try {
 			definition = new client.native.CustomElementRegistry(registry).get(
-				nElement.localName
+				nElement.localName,
 			);
 		} catch {
 			return;
@@ -582,12 +602,12 @@ export class AttributeLayer {
 	/** The qualified names the page should see, in the document's order. */
 	names(element: Element): string[] {
 		const all: string[] = new this.client.native.Element(
-			element
+			element,
 		).getAttributeNames();
 
 		let internal = false;
 		for (const name of drain(all)) {
-			if (isInternalAttribute(name)) {
+			if (isInternalAttribute(name) || this.isStampedNonce(element, name)) {
 				internal = true;
 				break;
 			}
@@ -596,6 +616,7 @@ export class AttributeLayer {
 
 		const out: string[] = [];
 		for (const name of drain(all)) {
+			if (this.isStampedNonce(element, name)) continue;
 			const mirrored = mirroredAttributeName(name);
 
 			// an ordinary attribute, in its own position
@@ -624,13 +645,15 @@ export class AttributeLayer {
 	 */
 	nodes(element: Element): Attr[] {
 		const map = new this.client.native.NamedNodeMap(
-			new this.client.native.Element(element).attributes
+			new this.client.native.Element(element).attributes,
 		);
 		const length = map.length;
 		const out: Attr[] = [];
 		for (let i = 0; i < length; i++) {
 			const attr: Attr = map.item(i);
-			const mirrored = mirroredAttributeName(this.attrName(attr));
+			const rawName = this.attrName(attr);
+			if (this.isStampedNonce(element, rawName)) continue;
+			const mirrored = mirroredAttributeName(rawName);
 			if (mirrored === "") continue;
 			if (mirrored !== null && this.raw.has(element, mirrored)) continue;
 			out[out.length] = mirrored === null ? attr : this.face(element, attr);
@@ -687,6 +710,7 @@ export class AttributeLayer {
 	/** The `Attr` node the page should see for `qualifiedName`, or null. */
 	node(element: Element, qualifiedName: string): Attr | null {
 		if (isInternalAttribute(qualifiedName)) return null;
+		if (this.isStampedNonce(element, qualifiedName)) return null;
 
 		const nElement = new this.client.native.Element(element);
 		const real: Attr | null = nElement.getAttributeNode(qualifiedName);
@@ -715,7 +739,7 @@ export class AttributeLayer {
 		return (
 			this.standIn(element, localName) ??
 			new this.client.native.Element(element).getAttributeNode(
-				mirrorAttributeName(localName)
+				mirrorAttributeName(localName),
 			)
 		);
 	}
@@ -802,7 +826,14 @@ export class AttributeLayer {
 		// the mirror is how the page's value is meant to be changed
 		if (!owner || isInternalAttribute(name)) {
 			const old = this.attrValue(attr);
-			this.setAttrValue(attr, value);
+			// An attribute node that is not on an element yet can still be named for
+			// a handler, and a document that requires trusted script takes only
+			// trusted text for one
+			const written =
+				!owner && this.client.realm?.isHandlerAttribute(name)
+					? this.client.realm.trusted(value)
+					: value;
+			this.setAttrValue(attr, written);
 			// a mirror node stands in for the attribute its rule stripped, so
 			// this is a change to *that* attribute, and its change steps run -
 			// `nonce`'s slot and `sandbox`'s token list follow it
@@ -863,7 +894,7 @@ export class AttributeLayer {
 		name: string,
 		attr: Attr,
 		value: string,
-		old: string | null
+		old: string | null,
 	): Attr | null {
 		const previous = this.standIn(element, name);
 
@@ -938,7 +969,7 @@ export class AttributeLayer {
 		// https://dom.spec.whatwg.org/#concept-element-attributes-set
 		const previous: Attr | null = nElement.getAttributeNodeNS(
 			namespace,
-			new this.client.native.Attr(attr).localName
+			new this.client.native.Attr(attr).localName,
 		);
 		const previousName = previous ? this.attrName(previous) : null;
 		const previousMirror = previous ? this.mirrorOf(element, previous) : null;
@@ -948,6 +979,17 @@ export class AttributeLayer {
 		let rewritten: string | null = value;
 		if (rewrite) {
 			rewritten = rewrite(value);
+			// In realm mode a page-given nonce attribute must never land as the live
+			// nonce the browser reads, even if a stamped nonce currently sits on it
+			if (
+				rewritten === null &&
+				this.client.realm &&
+				namespace === null &&
+				String_toLowerCase(name) === "nonce"
+			) {
+				this.raw.remove(element, "nonce");
+				return this.insertStripped(element, name, attr, value, staleMirror);
+			}
 			if (rewritten === null && !previous) {
 				return this.insertStripped(element, name, attr, value, staleMirror);
 			}

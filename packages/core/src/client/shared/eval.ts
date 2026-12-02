@@ -4,6 +4,10 @@ import { Object_defineProperty } from "@/shared/snapshot";
 import { isTrustedScript, trustedEvalString } from "@client/trustedtypes";
 import { assertEvalAllowed } from "@client/csp";
 
+// Direct eval is only rewritten into a call to this helper in rewritten code
+export const enabled = (client: ScramjetClient) =>
+	!client.flagEnabled("realmExecution");
+
 export default function (client: ScramjetClient, self: Self) {
 	// used for proxying *direct eval*
 	// eval("...") -> eval($scramjet$rewrite("..."))
@@ -21,7 +25,7 @@ export default function (client: ScramjetClient, self: Self) {
 				client.context,
 				client.meta,
 				false,
-				client
+				client,
 			);
 
 			return rewritten;
@@ -49,8 +53,8 @@ export function createIndirectEval(client: ScramjetClient) {
 					client.context,
 					client.meta,
 					false,
-					client
-				) as string
+					client,
+				) as string,
 			);
 		},
 	});

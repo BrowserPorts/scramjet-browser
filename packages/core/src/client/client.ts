@@ -4,16 +4,19 @@ import {
 	RawHeaders,
 } from "@mercuryworkshop/proxy-transports";
 import { SCRAMJETCLIENT } from "@/symbols";
+import { getClient, setClient } from "@client/clients";
 import { IFACE_NAME } from "@client/iface";
 import {
 	generatedFrameName,
 	getOwnPropertyDescriptorHandler,
 } from "@client/helpers";
 import { createLocationProxy } from "@client/location";
+import { RealmSupport } from "@client/realm-mode";
 import { createWrapFn } from "@client/shared/wrap";
 import { LifecycleHooks } from "@client/events";
 import {
 	frozenBaseUrl,
+	isJavascriptUrl,
 	rewriteUrl,
 	RewriteUrlOptions,
 	unrewriteUrl,
@@ -103,7 +106,7 @@ export type ScramjetClientInit = {
 	transport: ProxyTransport;
 	sendSetCookie: (
 		cookies: CookieSyncEntry[],
-		options?: CookieSyncOptions
+		options?: CookieSyncOptions,
 	) => Promise<void>;
 	shouldBlockMessageEvent?: (ev: MessageEvent) => boolean;
 	hookSubcontext: (self: Self, frame?: HTMLIFrameElement) => ScramjetClient;
@@ -134,11 +137,11 @@ export type ProxyCtx<
 		"construct",
 		(
 			args: ConstructorParameters<GlobalTraverse<T>>,
-			newTarget?: any
+			newTarget?: any,
 		) => InstanceType<GlobalTraverse<T>>,
 		(
 			that: ProxyApplyThis<T>,
-			args: Parameters<GlobalTraverse<T>>
+			args: Parameters<GlobalTraverse<T>>,
 		) => ReturnType<GlobalTraverse<T>>
 	>;
 	this: IfEquals<U, "construct", null, ProxyApplyThis<T>>;
@@ -155,7 +158,7 @@ export type ProxyCtx<
 			"construct",
 			InstanceType<GlobalTraverse<T>>,
 			ReturnType<GlobalTraverse<T>>
-		>
+		>,
 	) => void;
 	call: () => IfEquals<
 		U,
@@ -230,7 +233,7 @@ type SlotConstructBase = {
 	enter(
 		args: any[],
 		newTarget: any,
-		next: (args: any[], newTarget: any) => any
+		next: (args: any[], newTarget: any) => any,
 	): any;
 	body(args: any[], newTarget: any): any;
 };
@@ -296,6 +299,8 @@ function findBox(global: Window, seen: Window[]): SingletonBox | null {
 	seen[seen.length] = global;
 
 	try {
+		const existing = getClient(global);
+		if (existing) return existing.box;
 		if ((SCRAMJETCLIENT in global) as any) {
 			return global[SCRAMJETCLIENT].box;
 		}
@@ -401,6 +406,9 @@ export class ScramjetClient {
 
 	meta: URLMeta;
 
+	/** Set while the `realmExecution` flag is on: the part of the client that serves an embedder's realm */
+	realm: RealmSupport | null = null;
+
 	box: SingletonBox;
 
 	/** The attribute layer: every attribute read and write goes through it. */
@@ -451,12 +459,16 @@ export class ScramjetClient {
 				// a plugin that hands the page facades over DOM objects unwraps
 				// them here, before the native sees a receiver it would refuse
 				const nativeCall = this.hooks.lifecycle.nativeCall;
-				const prepare = (method: string, receiver: unknown, args: unknown[]) => {
+				const prepare = (
+					method: string,
+					receiver: unknown,
+					args: unknown[],
+				) => {
 					const props = { receiver, args };
 					Tap.dispatchSync(
 						nativeCall,
 						{ target: `${prototype}.prototype.${method}` },
-						props
+						props,
 					);
 
 					return props;
@@ -470,7 +482,7 @@ export class ScramjetClient {
 									const desc = descriptors[method];
 									if (!desc) {
 										throw new Error(
-											`No native method|getter ${method.toString()} found for ${prototype}`
+											`No native method|getter ${method.toString()} found for ${prototype}`,
 										);
 									}
 									if (typeof desc.value === "function") {
@@ -494,21 +506,21 @@ export class ScramjetClient {
 									const desc = descriptors[method];
 									if (!desc || !desc.set) {
 										throw new Error(
-											`No native setter ${method.toString()} found for ${prototype}`
+											`No native setter ${method.toString()} found for ${prototype}`,
 										);
 									}
 									const props = prepare(method, object, [value]);
 									Reflect_apply(desc.set, props.receiver, props.args);
 									return true;
 								},
-							}
+							},
 						);
 					}
 				};
 				this.nativeClasses.set(prototype, nativeClass);
 				return nativeClass;
 			},
-		}
+		},
 	);
 	private nativeClasses = new _Map<string, any>();
 	nativeStore: Map<string, Record<string, PropertyDescriptor>> = new _Map();
@@ -554,11 +566,11 @@ export class ScramjetClient {
 
 	constructor(
 		public global: GlobalThis,
-		public init: ScramjetClientInit
+		public init: ScramjetClientInit,
 	) {
-		if (SCRAMJETCLIENT in global) {
+		if (getClient(global) || SCRAMJETCLIENT in global) {
 			dbg.error(
-				"attempted to initialize a scramjet client, but one is already loaded - this is very bad"
+				"attempted to initialize a scramjet client, but one is already loaded - this is very bad",
 			);
 			throw new Error();
 		}
@@ -604,8 +616,22 @@ export class ScramjetClient {
 
 		this.serviceWorker = this.global.navigator.serviceWorker;
 
+		if (this.flagEnabled("realmExecution")) {
+			const eventType = init.context.config.realm?.eventType;
+			if (typeof eventType !== "string" || eventType === "") {
+				throw new Error(
+					"realmExecution is on but the config names no realm event type",
+				);
+			}
+			this.realm = new RealmSupport(this, eventType);
+		}
+
+		setClient(global, this);
 		if (iswindow) {
-			global.document[SCRAMJETCLIENT] = this;
+			setClient(global.document, this);
+			if (!this.realm) {
+				global.document[SCRAMJETCLIENT] = this;
+			}
 		}
 
 		this.indirectEval = createIndirectEval(this);
@@ -665,7 +691,9 @@ export class ScramjetClient {
 		};
 		this.locationProxy = createLocationProxy(this, global);
 
-		global[SCRAMJETCLIENT] = this;
+		if (!this.realm) {
+			global[SCRAMJETCLIENT] = this;
+		}
 	}
 
 	/** Apply document injection init when a client was already installed (e.g. early contentWindow). */
@@ -673,21 +701,29 @@ export class ScramjetClient {
 		initHeaders: RawHeaders;
 		referrer?: string;
 		cookies?: string;
+		nonce?: string;
 	}) {
 		this.initHeaders = ScramjetHeaders.fromRawHeaders(init.initHeaders);
 		// the content security policy is this document's response's, not the
 		// one a client hooked early started out with
 		this.box.cspStates.delete(this);
 		this.documentReferrer = init.referrer;
+		// A new document brings its own policy and nonce
+		this.context.nonce = init.nonce;
 		if (init.cookies !== undefined) {
 			this.context.cookieJar.load(init.cookies);
 		}
+		this.realm?.documentReplaced();
 	}
 
 	hook() {
 		// every module's `Proxy` and `Trap` handlers are fresh closures on each
 		// run, so a second hook would stack a second copy of all of them
 		if (this.hooked) throw new Error("client.hook() called twice");
+
+		// Takes hold of the natives it depends on and its Trusted Types policies
+		// before any module below replaces them
+		this.realm?.install();
 
 		const context = import.meta.webpackContext(".", {
 			recursive: true,
@@ -733,11 +769,11 @@ export class ScramjetClient {
 		this.listenerMethods = {
 			add: Object_getOwnPropertyDescriptor(
 				EventTarget_prototype,
-				"addEventListener"
+				"addEventListener",
 			).value,
 			remove: Object_getOwnPropertyDescriptor(
 				EventTarget_prototype,
-				"removeEventListener"
+				"removeEventListener",
 			).value,
 		};
 
@@ -777,7 +813,7 @@ export class ScramjetClient {
 		return Reflect_apply(
 			this.nativeStore.get("EventTarget").dispatchEvent.value,
 			target,
-			[event]
+			[event],
 		);
 	}
 
@@ -788,6 +824,13 @@ export class ScramjetClient {
 	set url(url: _URL | string) {
 		url = String(url);
 
+		// A javascript: URL runs code and leaves the page where it is, so in realm mode it is
+		// the realm's to run and the browser is never asked to navigate to it
+		if (this.realm && isJavascriptUrl(url)) {
+			this.realm.navigateToJavascriptUrl(url);
+			return;
+		}
+
 		Tap.dispatch(
 			this.hooks.lifecycle.navigate,
 			{
@@ -795,12 +838,35 @@ export class ScramjetClient {
 			},
 			{
 				url,
-			}
+			},
 		);
 
 		this.global.location.href = this.rewriteUrl(url, {
 			navigateType: "location",
 		});
+	}
+
+	/**
+	 * Sets the fragment of the address the page believes it has. A fragment navigation stays in the document and
+	 * fires `hashchange`, so only the fragment of the address the frame really has is changed, and the browser
+	 * does the rest, as it does for a page that is not proxied.
+	 */
+	setHash(value: string): void {
+		const next = new _URL(this.url.href);
+		next.hash = value;
+		const real = new _URL(
+			this.rewriteUrl(next.href, { navigateType: "location" }),
+		);
+		this.global.location.hash = real.hash;
+		Tap.dispatch(
+			this.hooks.lifecycle.navigate,
+			{
+				type: "hashchange",
+			},
+			{
+				url: this.url.href,
+			},
+		);
 	}
 
 	/**
@@ -970,7 +1036,7 @@ export class ScramjetClient {
 			// case-insensitive tokens
 			const tokens = String_split(
 				String_toLowerCase(sandbox),
-				new _RegExp("[\\t\\n\\f\\r ]+")
+				new _RegExp("[\\t\\n\\f\\r ]+"),
 			);
 			for (const token of drain(tokens)) {
 				if (token === "allow-same-origin") return false;
@@ -1044,7 +1110,7 @@ export class ScramjetClient {
 		const target = this.resolvePath(name as T);
 		if (!target) return;
 
-		this.RawProxy(target.owner, target.prop, handler, name);
+		this.RawProxy(target.owner, target.prop, handler, name as string);
 	}
 	/**
 	 * A named `apply`/`construct` pair for one intercepted member.
@@ -1122,7 +1188,7 @@ function construct(fn, args, newTarget) {
 
 return { apply, construct };
 
-//# sourceURL=${line(member)}.sj`
+//# sourceURL=${line(member)}.sj`,
 			)(Reflect_apply, Reflect_construct);
 		} catch (err) {
 			// a CSP that forbids `Function` is not a reason to lose the member
@@ -1143,7 +1209,7 @@ return { apply, construct };
 	private slotFor(
 		target: any,
 		key: string | symbol,
-		member: string
+		member: string,
 	): Slot | null {
 		// walked rather than read straight off `target`, because where an engine
 		// puts an interface's members is not fixed. Blink installs the global
@@ -1439,7 +1505,7 @@ return { apply, construct };
 		slot: Slot,
 		i: number,
 		args: any[],
-		newTarget: any
+		newTarget: any,
 	): any {
 		while (i >= 0 && !slot.calls[i].construct) i--;
 		if (i < 0) {
@@ -1472,7 +1538,7 @@ return { apply, construct };
 					slot,
 					at - 1,
 					ctx.args,
-					ctx.newTarget
+					ctx.newTarget,
 				);
 
 				return returnValue;
@@ -1586,7 +1652,7 @@ return { apply, construct };
 			const nativeCtor = slot.native.value;
 			const prototype = Object_getOwnPropertyDescriptor(
 				nativeCtor,
-				"prototype"
+				"prototype",
 			)?.value;
 			const constructorDescriptor =
 				prototype &&
@@ -1598,7 +1664,11 @@ return { apply, construct };
 				(constructorDescriptor.value === nativeCtor ||
 					constructorDescriptor.value === slot.callable)
 			) {
-				this.slotFor(prototype, "constructor", `${member}.prototype.constructor`);
+				this.slotFor(
+					prototype,
+					"constructor",
+					`${member}.prototype.constructor`,
+				);
 			}
 		}
 	}
@@ -1613,7 +1683,7 @@ return { apply, construct };
 		const target = this.resolvePath(name as T);
 		if (!target) return;
 
-		this.RawTrap(target.owner, target.prop, descriptor, name);
+		this.RawTrap(target.owner, target.prop, descriptor, name as string);
 	}
 
 	/**
@@ -1624,7 +1694,7 @@ return { apply, construct };
 		target: any,
 		prop: string,
 		descriptor: Trap<any>,
-		debugname?: string
+		debugname?: string,
 	) {
 		if (!target) return;
 		if (!prop) return;
@@ -1671,7 +1741,7 @@ return { apply, construct };
 		// it, which is what `Proxy` and `Trap` are for
 		if (this.hooked) {
 			throw new Error(
-				"client.Intercept() after client.hook() - wrap the member with client.Proxy() or client.Trap() instead"
+				"client.Intercept() after client.hook() - wrap the member with client.Proxy() or client.Trap() instead",
 			);
 		}
 
@@ -1727,14 +1797,14 @@ return { apply, construct };
 			old: ((...args: any[]) => any) | undefined,
 			validate: IDLValidator | undefined,
 			tramp: Trampoline,
-			check: ((receiver: any) => void) | undefined
+			check: ((receiver: any) => void) | undefined,
 		): SlotBase => {
 			// settled once, at install time, rather than on every call
 			const isAsync =
 				Object_getPrototypeOf(body) === AsyncFunction_prototype ||
 				String_startsWith(
 					String_trim(idlSignature(body)?.returns ?? ""),
-					"Promise<"
+					"Promise<",
 				);
 			const target = old || missingHalf;
 
@@ -1788,14 +1858,14 @@ return { apply, construct };
 			key: string | symbol,
 			prototype: any,
 			handlerDescriptor: PropertyDescriptor,
-			instance: boolean
+			instance: boolean,
 		) => {
 			const member = `${classname}.${String(key)}`;
 			const slot = this.slotFor(prototype, key, member);
 			if (!slot) return;
 			if (slot.base) {
 				dbg.error(
-					`${member} was already intercepted - one member has one implementation, so the second is being skipped`
+					`${member} was already intercepted - one member has one implementation, so the second is being skipped`,
 				);
 
 				return;
@@ -1808,13 +1878,13 @@ return { apply, construct };
 			if (old.get || old.set) {
 				if (handlerDescriptor.get && !old.get) {
 					dbg.warn(
-						`Intercept(${member}) adds a getter absent from the native attribute`
+						`Intercept(${member}) adds a getter absent from the native attribute`,
 					);
 					slot.addsGet = true;
 				}
 				if (handlerDescriptor.set && !old.set) {
 					dbg.warn(
-						`Intercept(${member}) adds a setter absent from the native attribute`
+						`Intercept(${member}) adds a setter absent from the native attribute`,
 					);
 					slot.addsSet = true;
 				}
@@ -1825,7 +1895,7 @@ return { apply, construct };
 						old.get,
 						undefined,
 						slot.tramp,
-						check
+						check,
 					);
 				}
 				if (handlerDescriptor.set) {
@@ -1834,7 +1904,7 @@ return { apply, construct };
 						old.set,
 						memberValidator(this.box, handlerDescriptor.set, true),
 						slot.tramp,
-						check
+						check,
 					);
 				}
 			} else if ("value" in handlerDescriptor) {
@@ -1843,7 +1913,7 @@ return { apply, construct };
 					old.value,
 					memberValidator(this.box, handlerDescriptor.value),
 					slot.tramp,
-					check
+					check,
 				);
 			} else {
 				return;
@@ -1860,7 +1930,7 @@ return { apply, construct };
 		const isClassMetadata = (
 			key: string | symbol,
 			desc: PropertyDescriptor,
-			isStatic: boolean
+			isStatic: boolean,
 		): boolean => {
 			if (key === "prototype") return true;
 			// the only own property class evaluation puts on `.prototype`
@@ -1888,7 +1958,7 @@ return { apply, construct };
 				if (!slot) continue;
 				if (slot.base) {
 					dbg.error(
-						`${member} was already intercepted - one member has one implementation, so the second is being skipped`
+						`${member} was already intercepted - one member has one implementation, so the second is being skipped`,
 					);
 					continue;
 				}
@@ -1983,7 +2053,7 @@ return { apply, construct };
 					this.slotFor(
 						prototype,
 						"constructor",
-						`${globalname}.prototype.constructor`
+						`${globalname}.prototype.constructor`,
 					);
 				}
 			} else {
@@ -2012,7 +2082,12 @@ return { apply, construct };
 			const parent = this.global.parent.window;
 			if (parent === this.global.window) return "top";
 
-			return parent[SCRAMJETCLIENT] ?? "foreign";
+			return (
+				getClient(parent) ??
+				this.box.globals.get(parent as Self) ??
+				parent[SCRAMJETCLIENT] ??
+				"foreign"
+			);
 		} catch {
 			return "unreachable";
 		}
@@ -2082,10 +2157,10 @@ return { apply, construct };
 	// generate a promise in the same realm as the relevant object
 	relevantPromise<T>(
 		relevantObject: any,
-		callback: () => Promise<T>
+		callback: () => Promise<T>,
 	): Promise<T> {
 		const RelevantPromise = this.relevantClient(relevantObject).nativeStore.get(
-			"window"
+			"window",
 		)!.Promise.value as PromiseConstructor;
 
 		return new RelevantPromise<T>((resolve, reject) => {

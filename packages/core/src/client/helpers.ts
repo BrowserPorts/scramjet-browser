@@ -8,6 +8,7 @@ import {
 	_Uint8Array,
 } from "@/shared/snapshot";
 import { SCRAMJETCLIENT } from "@/symbols";
+import { hasClient } from "./clients";
 // type-only: `client.ts` imports from here, and a value import would close the
 // cycle at runtime
 import type { ScramjetClient } from "./client";
@@ -59,11 +60,11 @@ export function openWindowSteps(
 	nativeOpen: (
 		url?: string,
 		target?: string,
-		features?: string
+		features?: string,
 	) => Window | null,
 	url?: string,
 	target?: string,
-	features?: string
+	features?: string,
 ): Window | null {
 	// https://html.spec.whatwg.org/multipage/document-sequences.html#valid-navigable-target-name-or-keyword -
 	// the keywords are ASCII case-insensitive, so `_TOP` is `_top`, and would
@@ -80,7 +81,7 @@ export function openWindowSteps(
 			? url
 			: client.rewriteUrl(
 					url,
-					keyword === "_self" ? { navigateType: "location" } : undefined
+					keyword === "_self" ? { navigateType: "location" } : undefined,
 				);
 
 	if (keyword === "_top" || keyword === "_unfencedtop") {
@@ -94,8 +95,17 @@ export function openWindowSteps(
 	if (!realwin) return realwin;
 
 	// i don't believe it's possible for a just-opened window to already have scramjet loaded but guard just in case
-	if (!(SCRAMJETCLIENT in realwin)) {
-		client.init.hookSubcontext(realwin as Self);
+	try {
+		void realwin.document;
+		if (
+			!hasClient(realwin) &&
+			!client.box.globals.has(realwin as Self) &&
+			(client.realm !== null || !(SCRAMJETCLIENT in realwin))
+		) {
+			client.init.hookSubcontext(realwin as Self);
+		}
+	} catch {
+		// cross-origin window
 	}
 
 	return realwin;
@@ -148,7 +158,7 @@ export const readAddEventListenerOptions = dictionaryReader(
 		once: `boolean = false`,
 		passive: `boolean`,
 		signal: `AbortSignal`,
-	}
+	},
 );
 
 /** https://dom.spec.whatwg.org/#dictdef-eventlisteneroptions */
@@ -156,7 +166,7 @@ export const readEventListenerOptions = dictionaryReader(
 	"EventListenerOptions",
 	{
 		capture: `boolean = false`,
-	}
+	},
 );
 
 /** https://cookiestore.spec.whatwg.org/#dictdef-cookiestoregetoptions */
@@ -165,7 +175,7 @@ export const readCookieStoreGetOptions = dictionaryReader(
 	{
 		name: `USVString`,
 		url: `USVString`,
-	}
+	},
 );
 
 /** https://cookiestore.spec.whatwg.org/#dictdef-cookieinit */
@@ -187,5 +197,5 @@ export const readCookieStoreDeleteOptions = dictionaryReader(
 		name: `required USVString`,
 		partitioned: `boolean = false`,
 		path: `USVString = "/"`,
-	}
+	},
 );

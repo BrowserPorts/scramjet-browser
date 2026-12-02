@@ -5,6 +5,9 @@ import { ScriptRealm } from "./shared/incumbency";
 import {
 	Object_getOwnPropertyNames,
 	Object_getOwnPropertyDescriptor,
+	Math_random,
+	Number_toString,
+	String_slice,
 	_WeakMap,
 	_Map,
 	_WeakSet,
@@ -39,7 +42,7 @@ export class SingletonBox {
 	locations: _Map<Location, ScramjetClient> = new _Map();
 	functions: _Map<typeof Function, ScramjetClient> = new _Map();
 	writeRewriters: _WeakMap<Document, IncrementalHtmlRewriter> = new _WeakMap(
-		[]
+		[],
 	);
 	taggedHeaders: _WeakSet<Headers> = new _WeakSet();
 	taggedResponses: _WeakSet<Response> = new _WeakSet();
@@ -174,6 +177,31 @@ export class SingletonBox {
 		new _WeakMap();
 
 	ctors: Record<string, ((...args: any[]) => any)[]> = Object_create(null);
+
+	/**
+	 * The windows that posted a message and are named by the message, as a message of the realm names its sender.
+	 * The browser takes the realm of the code that made the call as the sender, and a window another opened is
+	 * hooked by a copy of the runtime that is the opener's, so the browser would name the opener as the sender of
+	 * what the opened window posts to it.
+	 */
+	senders: _Map<string, Window> = new _Map();
+	private senderCount = 0;
+
+	/** Names a window that is about to post a message, which the receiving page reads its `source` back from */
+	registerSender(window: Window): string {
+		const id = `${(this.senderCount += 1)}.${String_slice(Number_toString(Math_random(), 36), 2)}`;
+		this.senders.set(id, window);
+		// A message that is never delivered, as one to a window that went away is, does not stay for good
+		if (this.senders.size > 1024) {
+			const oldest = this.senders.keys().next();
+			if (!oldest.done) this.senders.delete(oldest.value);
+		}
+		return id;
+	}
+
+	senderOf(id: unknown): Window | undefined {
+		return typeof id === "string" ? this.senders.get(id) : undefined;
+	}
 
 	sourcemaps: SourceMaps = {};
 

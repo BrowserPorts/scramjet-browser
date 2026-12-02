@@ -41,7 +41,7 @@ function getEnd(rewrite: Rewrite): number {
 export function registerRewrites(
 	client: ScramjetClient,
 	buf: string | Uint8Array,
-	tag: string
+	tag: string,
 ) {
 	// a script rewritten in the service worker carries its map inline as base64,
 	// because it can only reach us as source text. one rewritten in this realm
@@ -78,7 +78,7 @@ export function registerRewrites(
 			cursor += 4;
 
 			const oldStr = TextDecoder_decode(
-				sourcemap.subarray(cursor, cursor + oldLen)
+				sourcemap.subarray(cursor, cursor + oldLen),
 			);
 
 			rewrites.push({ type, start, end, str: oldStr });
@@ -122,7 +122,7 @@ function extractTag(fn: string): [string, number, number] | null {
 
 function doUnrewrite(
 	client: ScramjetClient,
-	ctx: ProxyCtx<"Function.prototype.toString", "apply">
+	ctx: ProxyCtx<"Function.prototype.toString", "apply">,
 ) {
 	// not `ctx.fn.call`, which looks `call` up on the page-writable
 	// Function.prototype
@@ -181,23 +181,28 @@ function doUnrewrite(
 	return ctx.return(newString);
 }
 
+// A realm never rewrites page script, so it has no rewrites to take back out of a
+// function's source. It still shows the native source for what the client replaced
 export const enabled = (client: ScramjetClient) =>
-	client.flagEnabled("sourcemaps");
+	client.flagEnabled("sourcemaps") || client.flagEnabled("realmExecution");
 
 export default function (client: ScramjetClient, self: Self) {
+	const unrewrites = !client.flagEnabled("realmExecution");
 	// a script rewritten outside the client pushes its own sourcemap
-	Object_defineProperty(self, client.config.globals.pushsourcemapfn, {
-		value: (buf: string | Uint8Array, tag: string) => {
-			// const before = performance.now();
-			registerRewrites(client, buf, tag);
-			// if (client.flagEnabled("rewriterLogs")) {
-			// 	dbg.time(client.meta, before, `scramtag parse for ${tag}`);
-			// }
-		},
-		enumerable: false,
-		writable: false,
-		configurable: false,
-	});
+	if (unrewrites) {
+		Object_defineProperty(self, client.config.globals.pushsourcemapfn, {
+			value: (buf: string | Uint8Array, tag: string) => {
+				// const before = performance.now();
+				registerRewrites(client, buf, tag);
+				// if (client.flagEnabled("rewriterLogs")) {
+				// 	dbg.time(client.meta, before, `scramtag parse for ${tag}`);
+				// }
+			},
+			enumerable: false,
+			writable: false,
+			configurable: false,
+		});
+	}
 
 	// when we rewrite javascript it will make function.toString leak internals
 	// this can lead to double rewrites which is bad
@@ -211,6 +216,7 @@ export default function (client: ScramjetClient, self: Self) {
 				// since we know it's a native function, no need to unrewrite
 				return;
 			}
+			if (!unrewrites) return;
 			// const before = performance.now();
 			doUnrewrite(client, ctx);
 			// dbg.time(client.meta, before, `scramtag unrewrite for ${ctx.fn.name}`);

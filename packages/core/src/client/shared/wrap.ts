@@ -72,6 +72,9 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 }
 
 export const order = 4;
+// Rewritten code is what calls these helpers, and in realm mode nothing is rewritten
+export const enabled = (client: ScramjetClient) =>
+	!client.flagEnabled("realmExecution");
 export default function (client: ScramjetClient, self: GlobalThis) {
 	// the native `location` accessor, so a read or write through another
 	// window-like object whose own accessor throws (a cross-origin window) can
@@ -82,7 +85,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	const sameLocationAccessor = (
 		that: any,
 		half: "get" | "set",
-		error: unknown
+		error: unknown,
 	): boolean => {
 		const native = realLocationDescriptor?.[half];
 		if (!native) return false;
@@ -182,7 +185,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			},
 			configurable: false,
 			enumerable: false,
-		}
+		},
 	);
 	Object_defineProperty(
 		self.Object.prototype,
@@ -197,7 +200,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			},
 			configurable: false,
 			enumerable: false,
-		}
+		},
 	);
 	Object_defineProperty(
 		self.Object.prototype,
@@ -211,7 +214,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			},
 			configurable: false,
 			enumerable: false,
-		}
+		},
 	);
 	Object_defineProperty(
 		self.Object.prototype,
@@ -225,7 +228,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			},
 			configurable: false,
 			enumerable: false,
-		}
+		},
 	);
 
 	// location = "..." can't be rewritten as wrapfn(location) = ..., so instead it will actually be rewritten as

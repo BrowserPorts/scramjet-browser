@@ -7,10 +7,14 @@ import {
 } from "@rewriters/importmap";
 import { Object_defineProperty, Promise_reject, _URL } from "@/shared/snapshot";
 
+// import() and import.meta are only rewritten into these helpers in rewritten code
+export const enabled = (client: ScramjetClient) =>
+	!client.flagEnabled("realmExecution");
+
 export default function (client: ScramjetClient, self: Self) {
 	const boundimport = new client.native.window(self).Function(
 		"url",
-		"return import(url)"
+		"return import(url)",
 	);
 
 	/**
@@ -58,7 +62,7 @@ export default function (client: ScramjetClient, self: Self) {
 					return Promise_reject(
 						client.errors.typeError({
 							detail: `Failed to resolve module specifier '${url}'`,
-						})
+						}),
 					);
 				}
 				// through a prefix entry: the URL a static import of the same
@@ -69,8 +73,8 @@ export default function (client: ScramjetClient, self: Self) {
 							match.viaPrefix.address,
 							match.viaPrefix.rest,
 							client.context,
-							client.meta
-						)
+							client.meta,
+						),
 					);
 				}
 				resolved = match?.url ?? null;

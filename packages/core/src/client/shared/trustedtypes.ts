@@ -6,6 +6,9 @@ import {
 	drain,
 } from "@/shared/snapshot";
 
+export const enabled = (client: ScramjetClient) =>
+	!client.flagEnabled("realmExecution");
+
 export default function (client: ScramjetClient) {
 	client.Proxy("TrustedTypePolicyFactory.prototype.createPolicy", {
 		apply(ctx) {
