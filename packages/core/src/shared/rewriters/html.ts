@@ -2,7 +2,7 @@ import {
 	injectedAttribute,
 	internalMirrorAttribute,
 	logicalMirrorAttribute,
-	scriptSourceAttribute
+	scriptSourceAttribute,
 } from "@/runtime-identity";
 import {
 	type AnyNode,
@@ -89,7 +89,7 @@ function replaceAttribute(
 	attribs: Record<string, string>,
 	from: string,
 	to: string,
-	value: string
+	value: string,
 ) {
 	const keys = Object_keys(attribs);
 	const values: string[] = [];
@@ -146,7 +146,7 @@ export class IncrementalHtmlRewriter {
 	constructor(
 		private readonly context: ScramjetContext,
 		private readonly meta: URLMeta,
-		private readonly htmlcontext: HtmlContext
+		private readonly htmlcontext: HtmlContext,
 	) {
 		this.parser = new Parser(this.builder, {
 			startingForeignContext: htmlcontext.foreignContext,
@@ -217,7 +217,7 @@ export class IncrementalHtmlRewriter {
 				node,
 				this.context,
 				this.meta,
-				this.htmlcontext
+				this.htmlcontext,
 			);
 			this.rewrittenNodes[index] = rewritten;
 		}
@@ -242,7 +242,7 @@ function rewriteHtmlInner(
 	html: string | ChildNode,
 	context: ScramjetContext,
 	meta: URLMeta,
-	htmlcontext: HtmlContext
+	htmlcontext: HtmlContext,
 ) {
 	if (typeof html !== "string") {
 		html = render(html);
@@ -263,9 +263,14 @@ function rewriteHtmlInner(
 			htmlcontext,
 			origHtml: html,
 		},
-		undefined
+		undefined,
 	);
-	traverseParsedHtml(root, context, meta, htmlcontext.originalAttributes !== false);
+	traverseParsedHtml(
+		root,
+		context,
+		meta,
+		htmlcontext.originalAttributes !== false,
+	);
 
 	let htmlRoot: Element | undefined;
 	let headElement: Element | undefined;
@@ -332,12 +337,12 @@ function rewriteHtmlInner(
 			root,
 			htmlcontext,
 			script,
-			(source) => rewriteInjectedJs(source, "document", context, meta)
+			(source) => rewriteInjectedJs(source, "document", context, meta),
 		);
 
 		if (isQuirky) {
 			dbg.warn(
-				`detected quirky document structure parsing @ ${meta.origin.href}!`
+				`detected quirky document structure parsing @ ${meta.origin.href}!`,
 			);
 			// Weird document structure could get page scripts loaded before our
 			// inject scripts, so they go as early as possible -- but AFTER the
@@ -392,7 +397,7 @@ function rewriteHtmlInner(
 			htmlcontext,
 			origHtml: html,
 		},
-		props
+		props,
 	);
 
 	if (props.setRawHtml !== undefined) {
@@ -406,7 +411,7 @@ export function rewriteHtml(
 	html: string,
 	context: ScramjetContext,
 	meta: URLMeta,
-	htmlcontext: HtmlContext
+	htmlcontext: HtmlContext,
 ) {
 	const before = Performance_now();
 	const ret = rewriteHtmlInner(html, context, meta, htmlcontext);
@@ -427,7 +432,7 @@ export function rewriteHtml(
 export function unrewriteHtml(
 	html: string,
 	foreignContext?: ForeignContext,
-	context?: ScramjetContext
+	context?: ScramjetContext,
 ) {
 	const root = parseDocument(html, {
 		startingForeignContext: foreignContext,
@@ -527,7 +532,7 @@ function traverseParsedHtml(
 	node: AnyNode,
 	context: ScramjetContext,
 	meta: URLMeta,
-	mirrors = true
+	mirrors = true,
 ): AnyNode {
 	const htmlHooks = context.hooks?.rewriter.html;
 	if (node.type !== ElementType.Tag) {
@@ -543,7 +548,7 @@ function traverseParsedHtml(
 							: null,
 					meta,
 				},
-				props
+				props,
 			);
 			node.data = props.text;
 		}
@@ -575,12 +580,17 @@ function traverseParsedHtml(
 					value,
 					context,
 					meta,
-					(name) => attribs[name] || null
+					(name) => attribs[name] || null,
 				);
 
 				if (v === null) {
 					if (mirrors)
-					replaceAttribute(attribs, attr, internalMirrorAttribute(attr), value);
+						replaceAttribute(
+							attribs,
+							attr,
+							internalMirrorAttribute(attr),
+							value,
+						);
 					else delete attribs[attr];
 				} else {
 					attribs[attr] = v;
@@ -611,7 +621,7 @@ function traverseParsedHtml(
 				meta,
 				false,
 				true,
-				eventHandlerPrelude(context, node.name, attr)
+				eventHandlerPrelude(context, node.name, attr),
 			) as string;
 		}
 	}
@@ -632,7 +642,7 @@ function traverseParsedHtml(
 		// against it - both from the source, not the rewritten map
 		if (mirrors)
 			attribs[SCRIPT_SOURCE_ATTRIBUTE] = bytesToBase64(
-				TextEncoder_encode(text.data)
+				TextEncoder_encode(text.data),
 			);
 		try {
 			text.data = rewriteImportMap(text.data, context, meta);
@@ -645,27 +655,28 @@ function traverseParsedHtml(
 			"type" in attribs ? attribs.type : undefined,
 			"language" in attribs ? attribs.language : undefined,
 			"type" in attribs,
-			"language" in attribs
+			"language" in attribs,
 		);
 		if (isScriptType(scriptBlockType)) {
-			let js = text.data;
+			const js = text.data;
 			const module = isModuleScriptType(scriptBlockType);
 			if (mirrors)
-				attribs[SCRIPT_SOURCE_ATTRIBUTE] = bytesToBase64(TextEncoder_encode(js));
-			const htmlcomment = /<!--[\s\S]*?-->/g;
-			js = js.replace(htmlcomment, "");
+				attribs[SCRIPT_SOURCE_ATTRIBUTE] = bytesToBase64(
+					TextEncoder_encode(js),
+				);
 			text.data = rewriteJs(
 				js,
 				"(inline script element)",
 				context,
 				meta,
-				module
+				module,
 			) as string;
 		}
 	}
 
 	// plugins see an element once scramjet has rewritten it, before its children
-	if (htmlHooks) Tap.dispatchSync(htmlHooks.element, { element: node, meta }, {});
+	if (htmlHooks)
+		Tap.dispatchSync(htmlHooks.element, { element: node, meta }, {});
 
 	traverseChildren(node, context, meta, mirrors);
 
@@ -676,7 +687,7 @@ function traverseChildren(
 	node: Document | Element | CDATA,
 	context: ScramjetContext,
 	meta: URLMeta,
-	mirrors: boolean
+	mirrors: boolean,
 ) {
 	for (let index = 0; index < node.children.length; index++) {
 		const child = node.children[index];
@@ -695,7 +706,7 @@ function traverseChildren(
 export function rewriteSrcset(
 	srcset: string,
 	context: ScramjetContext,
-	meta: URLMeta
+	meta: URLMeta,
 ) {
 	const isSpace = (c: string) =>
 		c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
@@ -768,7 +779,7 @@ const windowHandlerElements = ["body", "frameset"];
 export function eventHandlerPrelude(
 	context: ScramjetContext,
 	element: string,
-	attribute: string
+	attribute: string,
 ): string {
 	if (
 		Array_indexOf(windowHandlerElements, element) === -1 ||

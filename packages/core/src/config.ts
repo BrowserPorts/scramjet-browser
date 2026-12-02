@@ -31,7 +31,7 @@ export const defaultConfig: ScramjetConfig = {
 		cleanErrors: true,
 		sourcemaps: true,
 		destructureRewrites: true,
-		allowInvalidJs: true,
+		allowInvalidJs: false,
 		debugTrampolines: false,
 		encapsulateWorkers: true,
 		debugSourceURL: false,
