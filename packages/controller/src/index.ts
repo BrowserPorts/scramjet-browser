@@ -147,7 +147,7 @@ const DEFAULT_STORAGE_PARTITION = "cookies";
 let cookieDbPromise: Promise<IDBDatabase> | null = null;
 
 function parsePersistedCookieState(
-	value: unknown
+	value: unknown,
 ): PersistedCookieState | null {
 	if (
 		typeof value !== "object" ||
@@ -202,7 +202,7 @@ function openCookieDatabase(): Promise<IDBDatabase> {
 }
 
 async function readCookieState(
-	storagePartitionKey: string
+	storagePartitionKey: string,
 ): Promise<PersistedCookieState | null> {
 	try {
 		const db = await openCookieDatabase();
@@ -220,19 +220,19 @@ async function readCookieState(
 async function writeCookieState(
 	storagePartitionKey: string,
 	cookies: string,
-	currentUpdatedAt: number
+	currentUpdatedAt: number,
 ): Promise<number> {
 	try {
 		const db = await openCookieDatabase();
 		const transaction = db.transaction(COOKIE_STORE_NAME, "readwrite");
 		const store = transaction.objectStore(COOKIE_STORE_NAME);
 		const existing = parsePersistedCookieState(
-			await requestToPromise(store.get(storagePartitionKey))
+			await requestToPromise(store.get(storagePartitionKey)),
 		);
 		const updatedAt = Math.max(
 			Date.now(),
 			currentUpdatedAt + 1,
-			(existing?.updatedAt ?? 0) + 1
+			(existing?.updatedAt ?? 0) + 1,
 		);
 		const state: PersistedCookieState = {
 			updatedAt,
@@ -252,7 +252,7 @@ function makeId(): string {
 	// requests and its port by
 	const bytes = crypto.getRandomValues(new Uint8Array(16));
 	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
-		""
+		"",
 	);
 }
 
@@ -392,7 +392,7 @@ export class Controller {
 						this.wasmPayload,
 						"wasm",
 						frame.fetchHandler.context,
-						{ origin: url, base: url } as URLMeta
+						{ origin: url, base: url } as URLMeta,
 					);
 
 					return [
@@ -422,7 +422,7 @@ export class Controller {
 					referrer: data.referrer,
 					body: data.body,
 					cache: data.cache,
-					clientId: data.clientId,
+					clientId: data.clientId ?? "",
 				});
 
 				return [
@@ -505,7 +505,7 @@ export class Controller {
 		this.scramjetConfig = deepMerge(scramjetConfig, scramjetDefaultConfig);
 		this.scramjetConfig = deepMerge(
 			this.scramjetConfig,
-			init.scramjetConfig || {}
+			init.scramjetConfig || {},
 		) as ScramjetConfig;
 		this.prefix = this.config.prefix + this.id + "/";
 		this.serviceWorkerController = init.serviceworker;
@@ -515,7 +515,7 @@ export class Controller {
 				init.storagePartitionKey.length === 0)
 		) {
 			throw new Error(
-				"Scramjet Controller's storage partition key has to be a non-empty string"
+				"Scramjet Controller's storage partition key has to be a non-empty string",
 			);
 		}
 		this.storagePartitionKey =
@@ -524,7 +524,7 @@ export class Controller {
 		this.cookieSyncChannel = new BroadcastChannel(
 			init.storagePartitionKey === undefined
 				? BROADCASTCHANNEL_NAME
-				: `${BROADCASTCHANNEL_NAME}:${encodeURIComponent(init.storagePartitionKey)}`
+				: `${BROADCASTCHANNEL_NAME}:${encodeURIComponent(init.storagePartitionKey)}`,
 		);
 
 		this.ready = Promise.all([
@@ -543,19 +543,19 @@ export class Controller {
 					throw new Error("Port not found");
 				}
 				this.port.postMessage(data, transfer);
-			}
+			},
 		);
 		this.transport = init.transport;
 
 		this.cookieSyncChannel.addEventListener(
 			"message",
-			this.onCookieSyncMessage
+			this.onCookieSyncMessage,
 		);
 		this.setupMessagePort();
 
 		navigator.serviceWorker.addEventListener(
 			"message",
-			this.onServiceWorkerMessage
+			this.onServiceWorkerMessage,
 		);
 	}
 
@@ -580,7 +580,7 @@ export class Controller {
 			throw new Error("Scramjet Controller is closed");
 		}
 		const registration = await navigator.serviceWorker.getRegistration(
-			new URL("/", location.href).href
+			new URL("/", location.href).href,
 		);
 		const worker = registration?.active ?? navigator.serviceWorker.controller;
 		if (worker) this.serviceWorkerController = worker;
@@ -617,11 +617,11 @@ export class Controller {
 			this.transportChannels.clear();
 			navigator.serviceWorker.removeEventListener(
 				"message",
-				this.onServiceWorkerMessage
+				this.onServiceWorkerMessage,
 			);
 			this.cookieSyncChannel.removeEventListener(
 				"message",
-				this.onCookieSyncMessage
+				this.onCookieSyncMessage,
 			);
 			this.cookieSyncChannel.close();
 			if (this.port) {
@@ -670,13 +670,13 @@ export class Controller {
 					id: this.id,
 				},
 			},
-			[channel.port2]
+			[channel.port2],
 		);
 	}
 
 	// TODO: should this be a method on the cookie jar?
 	private async applyCookieSyncEntries(
-		cookies: SerializedCookieSyncEntry[] | undefined
+		cookies: SerializedCookieSyncEntry[] | undefined,
 	) {
 		if (!Array.isArray(cookies)) {
 			return;
@@ -699,7 +699,7 @@ export class Controller {
 	 */
 	async propagateCookieSync(
 		cookies: SerializedCookieSyncEntry[],
-		options: CookieSyncOptions = {}
+		options: CookieSyncOptions = {},
 	): Promise<void> {
 		const update: CookieSyncUpdate = {
 			cookies,
@@ -707,8 +707,8 @@ export class Controller {
 		};
 		await Promise.all(
 			Array.from(this.transportChannels, (channel) =>
-				this.deliverCookieSync(channel, update)
-			)
+				this.deliverCookieSync(channel, update),
+			),
 		);
 	}
 
@@ -723,12 +723,12 @@ export class Controller {
 	 */
 	private async deliverCookieSync(
 		channel: TransportChannel,
-		update: CookieSyncUpdate
+		update: CookieSyncUpdate,
 	): Promise<void> {
 		if (!channel.receivesCookies || channel.behind) return;
 		const delivered = channel.rpc.call("cookieSync", update).then(
 			() => true,
-			() => true
+			() => true,
 		);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<false>((resolve) => {
@@ -782,7 +782,7 @@ export class Controller {
 		const updatedAt = await writeCookieState(
 			this.storagePartitionKey,
 			this.cookieJar.dump(),
-			this.cookieUpdatedAt
+			this.cookieUpdatedAt,
 		);
 		if (updatedAt <= this.cookieUpdatedAt) {
 			return;
@@ -809,7 +809,7 @@ export class Controller {
 		}
 		if (!this.ready) {
 			throw new Error(
-				"Controller is not ready! Try awaiting controller.wait()"
+				"Controller is not ready! Try awaiting controller.wait()",
 			);
 		}
 		element ??= document.createElement("iframe");
@@ -829,9 +829,9 @@ function base64Encode(text: string) {
 			.encode(text)
 			.reduce(
 				(data, byte) => (data.push(String.fromCharCode(byte)), data),
-				[] as any
+				[] as any,
 			)
-			.join("")
+			.join(""),
 	);
 }
 
@@ -841,14 +841,14 @@ function yieldGetInjectScripts(
 	prefix: URL,
 	cookieJar: CookieStore,
 	codecEncode: (input: string) => string,
-	codecDecode: (input: string) => string
+	codecDecode: (input: string) => string,
 ) {
 	const getInjectScripts: ScramjetInterface["getInjectScripts"] = (
 		meta,
 		_root,
 		htmlcontext,
 		script,
-		transform = (source: string) => source
+		transform = (source: string) => source,
 	) => {
 		function base64Encode(text: string) {
 			return btoa(
@@ -856,9 +856,9 @@ function yieldGetInjectScripts(
 					.encode(text)
 					.reduce(
 						(data, byte) => (data.push(String.fromCharCode(byte)), data),
-						[] as any
+						[] as any,
 					)
-					.join("")
+					.join(""),
 			);
 		}
 		return [
@@ -869,8 +869,17 @@ function yieldGetInjectScripts(
 				"data:text/javascript;charset=utf-8;base64," +
 					base64Encode(
 						transform(`
+					// In realm mode the document's policy admits scripts by nonce, and the client
+					// stamps the same nonce on the scripts it stubs later. This script carries it
+					const nonce = (document.currentScript && document.currentScript.nonce) || undefined;
 					document.querySelectorAll(${JSON.stringify("script[" + sjconfig.identity.injectedAttribute + "]")}).forEach(script => script.remove());
-					self[${JSON.stringify(sjconfig.identity.controllerNamespace)}].load({
+					// Capture load into a local and drop the bundle globals before running it.
+					// controller.inject.js already captured core's exports at evaluation time,
+					// so removing both globals leaves zero own properties on window in realm mode.
+					const load = self[${JSON.stringify(sjconfig.identity.controllerNamespace)}].load;
+					delete self[${JSON.stringify(sjconfig.identity.controllerNamespace)}];
+					delete self[${JSON.stringify(sjconfig.identity.runtimeNamespace)}];
+					load({
 						config: ${JSON.stringify(config)},
 						sjconfig: ${JSON.stringify(sjconfig)},
 						prefix: new URL("${prefix.href}"),
@@ -880,9 +889,10 @@ function yieldGetInjectScripts(
 						codecDecode: ${codecDecode.toString()},
 						initHeaders: ${JSON.stringify(htmlcontext.headers ?? [])},
 						referrer: ${JSON.stringify(htmlcontext.referrer)},
-					})
-				`)
-					)
+						nonce,
+					});
+				`),
+					),
 			),
 		];
 	};
@@ -917,13 +927,13 @@ export class Frame {
 					new URL(this.prefix, location.href),
 					this.controller.cookieJar,
 					this.controller.config.codec.encode,
-					this.controller.config.codec.decode
+					this.controller.config.codec.decode,
 				),
 				getWorkerInjectScripts: (
 					meta,
 					type,
 					script,
-					transform = (source: string) => source
+					transform = (source: string) => source,
 				) => {
 					let str = "";
 
@@ -935,6 +945,7 @@ export class Frame {
 								transform(`
 					(()=>{
 						const { ScramjetClient, CookieJar, setWasm } = self[${JSON.stringify(this.scramjetConfig.identity.runtimeNamespace)}];
+						delete self[${JSON.stringify(this.scramjetConfig.identity.runtimeNamespace)}];
 
 						setWasm(Uint8Array.from(atob(self[${JSON.stringify(this.scramjetConfig.identity.wasmNamespace)}]), (c) => c.charCodeAt(0)));
 						delete self[${JSON.stringify(this.scramjetConfig.identity.wasmNamespace)}];
@@ -958,8 +969,8 @@ export class Frame {
 
 						client.hook();
 					})();
-					`)
-							)
+					`),
+							),
 					);
 
 					return str;
@@ -974,7 +985,7 @@ export class Frame {
 	constructor(
 		public controller: Controller,
 		public element: HTMLIFrameElement,
-		public options: FrameOptions = {}
+		public options: FrameOptions = {},
 	) {
 		this.id = makeId();
 		this.prefix = this.controller.prefix + this.id + "/";
@@ -998,7 +1009,7 @@ export class Frame {
 						url: url.href,
 						cookie,
 					})),
-					options
+					options,
 				);
 			},
 			async fetchBlobUrl(url, init) {
@@ -1022,11 +1033,11 @@ export class Frame {
 		for (const plugin of this.plugins) {
 			for (const dependency of plugin.dependencies) {
 				const dependencyPlugin = this.plugins.find(
-					(p) => p.name === dependency
+					(p) => p.name === dependency,
 				);
 				if (!dependencyPlugin) {
 					throw new Error(
-						`Dependency ${dependency} not found for plugin ${plugin.name}`
+						`Dependency ${dependency} not found for plugin ${plugin.name}`,
 					);
 				}
 			}

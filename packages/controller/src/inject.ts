@@ -7,11 +7,13 @@ import {
 	type CookieSyncUpdate,
 	RemoteTransport,
 } from "@mercuryworkshop/rpc";
-import type { Config } from ".";
+import type { Config, Frame } from ".";
 import { CONTROLLERFRAME } from "./symbols";
 import type { SerializedCookieSyncEntry } from "./types";
 import {
 	CookieJar,
+	getClient,
+	realmDocumentEventType,
 	SCRAMJETCLIENT,
 	ScramjetClient,
 	setWasm,
@@ -24,6 +26,55 @@ import {
 const sw = navigator.serviceWorker?.controller;
 
 const EventTarget_addEventListener = EventTarget.prototype.addEventListener;
+const EventTarget_dispatchEvent = EventTarget.prototype.dispatchEvent;
+
+/**
+ * The controller frame whose iframe holds the document at `win`, found by the iframes
+ * themselves. A frame that booted its own copy of the runtime cannot see the clients of
+ * its ancestors, which belong to other copies, but the controller frame is a property
+ * of the iframe element the application created, and that element can be read from any
+ * window in the same origin. Realm mode needs it for every frame, since a frame with
+ * no controller frame has no realm to send its scripts to.
+ *
+ * A window that another opened has no iframe above it, and takes the controller frame
+ * of the window that opened it, so the page an OAuth popup loads runs its scripts in a
+ * realm as the page that opened it does.
+ */
+function controllerFrameAbove(win: Window): Frame | undefined {
+	// This window has not been hooked yet, so its own accessor is the browser's
+	const read = Object.getOwnPropertyDescriptor(win, "frameElement")?.get;
+	if (typeof read !== "function") return undefined;
+	let current: Window = win;
+	for (let depth = 0; depth < 64; depth++) {
+		let parent: Window;
+		let element: unknown;
+		try {
+			parent = current.parent;
+			element = Reflect.apply(read, current, []);
+		} catch {
+			// A parent in another origin has nothing to read
+			return undefined;
+		}
+		const handle = (element as Record<symbol, Frame | undefined> | null)?.[
+			CONTROLLERFRAME
+		];
+		if (handle) return handle;
+		if (parent === current) {
+			// The top of a tree that no controller frame holds: a window another opened goes on from its opener
+			let opener: Window | null;
+			try {
+				opener = current.opener as Window | null;
+			} catch {
+				return undefined;
+			}
+			if (!opener || opener === current) return undefined;
+			current = opener;
+			continue;
+		}
+		current = parent;
+	}
+	return undefined;
+}
 
 /**
  * A page's copy of the controller's cookie jar, kept in step over the page's
@@ -38,7 +89,7 @@ class CookieMirror implements CookieSyncSink {
 
 	async track(
 		entries: SerializedCookieSyncEntry[],
-		applied: Promise<unknown>
+		applied: Promise<unknown>,
 	): Promise<undefined> {
 		for (const entry of entries) this.pending.add(entry);
 		try {
@@ -87,24 +138,50 @@ type Init = {
 		prefix: URL,
 		cookieJar: CookieJar,
 		codecEncode: (input: string) => string,
-		codecDecode: (input: string) => string
+		codecDecode: (input: string) => string,
 	) => any;
 	codecEncode: (input: string) => string;
 	codecDecode: (input: string) => string;
 	initHeaders: RawHeaders;
 	/** document.referrer, for a document the proxy served. */
 	referrer?: string;
+	/** The nonce of the document's content security policy, in realm mode */
+	nonce?: string;
 };
 
 export function load(init: Init) {
-	if (SCRAMJETCLIENT in globalThis) {
+	const sync = {
+		initHeaders: init.initHeaders,
+		referrer: init.referrer,
+		...(init.nonce === undefined ? {} : { nonce: init.nonce }),
+	};
+	const hooked =
+		getClient(globalThis) ??
+		(SCRAMJETCLIENT in globalThis
+			? ((globalThis as any)[SCRAMJETCLIENT] as ScramjetClient)
+			: undefined);
+	if (hooked !== undefined) {
 		// the reused window's jar is kept in step over its transport, so the
 		// cookies baked into this document are older than the ones it has
-		((globalThis as any)[SCRAMJETCLIENT] as ScramjetClient).syncDocumentInit({
-			initHeaders: init.initHeaders,
-			referrer: init.referrer,
-		});
+		hooked.syncDocumentInit(sync);
 		return;
+	}
+	if (init.sjconfig.flags.realmExecution) {
+		// The client that hooked this window may belong to another runtime copy that
+		// this bundle cannot reach via its WeakMap, and realm mode writes no symbol
+		// onto window. Dispatch a cancelable document handoff event: a live realm
+		// listener cancels it and syncs the new document's policy and nonce.
+		const eventType = init.sjconfig.realm?.eventType;
+		if (typeof eventType === "string" && eventType !== "") {
+			const delivered = !EventTarget_dispatchEvent.call(
+				globalThis,
+				new CustomEvent(realmDocumentEventType(eventType), {
+					cancelable: true,
+					detail: sync,
+				}),
+			);
+			if (delivered) return;
+		}
 	}
 	const slot = self as unknown as Record<string, unknown>;
 	if (!(wasmNamespace in slot)) {
@@ -117,7 +194,7 @@ export function load(init: Init) {
 		throw new Error("WASM not found in global scope!");
 	}
 	const wasm = Uint8Array.from(atob(String(slot[wasmNamespace])), (c) =>
-		c.charCodeAt(0)
+		c.charCodeAt(0),
 	);
 	delete slot[wasmNamespace];
 	setWasm(wasm);
@@ -126,30 +203,35 @@ export function load(init: Init) {
 }
 
 /**
- * Has the nearest ancestor that has a client install one here, and reports
- * whether one did. An ancestor of another origin cannot be read, and ends the
- * search.
+ * Has the nearest ancestor (or opener) that has a client install one here, and
+ * reports whether one did. An ancestor of another origin cannot be read, and
+ * ends the search.
  */
 function borrowClient(init: Init): boolean {
 	try {
 		let ancestor: Window = window;
-		while (ancestor.parent !== ancestor) {
-			ancestor = ancestor.parent;
-			const lender = (ancestor as any)[SCRAMJETCLIENT] as
-				| ScramjetClient
-				| undefined;
+		for (let depth = 0; depth < 64; depth++) {
+			let next: Window | null = null;
+			if (ancestor.parent !== ancestor) {
+				next = ancestor.parent;
+			} else if (ancestor.opener && ancestor.opener !== ancestor) {
+				next = ancestor.opener as Window;
+			}
+			if (!next) break;
+			ancestor = next;
+			const lender =
+				getClient(ancestor) ??
+				((ancestor as any)[SCRAMJETCLIENT] as ScramjetClient | undefined);
 			if (!lender) continue;
-			lender.init.hookSubcontext(
+			const client = lender.init.hookSubcontext(
 				globalThis as any,
-				(window.frameElement as HTMLIFrameElement | null) ?? undefined
+				(window.frameElement as HTMLIFrameElement | null) ?? undefined,
 			);
-			const client = (globalThis as any)[SCRAMJETCLIENT] as
-				| ScramjetClient
-				| undefined;
 			if (!client) return false;
 			client.syncDocumentInit({
 				initHeaders: init.initHeaders,
 				referrer: init.referrer,
+				...(init.nonce === undefined ? {} : { nonce: init.nonce }),
 			});
 			return true;
 		}
@@ -172,7 +254,7 @@ class ExecutionContextWrapper {
 	constructor(
 		public global: typeof globalThis,
 		public init: Init,
-		inherited?: ExecutionContextWrapper
+		inherited?: ExecutionContextWrapper,
 	) {
 		// an initial blank, document-written or opened window reads the same jar
 		// as the window it came from
@@ -191,7 +273,7 @@ class ExecutionContextWrapper {
 					prefix: this.init.prefix.href,
 				},
 			},
-			[channel.port2]
+			[channel.port2],
 		);
 
 		// a page that is hidden or gone cannot answer, so it stops holding up
@@ -210,12 +292,12 @@ class ExecutionContextWrapper {
 		EventTarget_addEventListener.call(
 			this.global,
 			"pagehide",
-			onPageHide as EventListener
+			onPageHide as EventListener,
 		);
 		EventTarget_addEventListener.call(
 			this.global,
 			"pageshow",
-			onPageShow as EventListener
+			onPageShow as EventListener,
 		);
 
 		this.injectScramjet();
@@ -237,7 +319,9 @@ class ExecutionContextWrapper {
 			isTopLevel = false;
 			let currentwin = this.global.window;
 			while (currentwin.parent !== currentwin) {
-				const currentclient = currentwin[SCRAMJETCLIENT];
+				const currentclient =
+					getClient(currentwin) ??
+					((currentwin as any)[SCRAMJETCLIENT] as ScramjetClient | undefined);
 				if (!currentclient) {
 					currentwin = currentwin.parent.window;
 					continue;
@@ -250,10 +334,14 @@ class ExecutionContextWrapper {
 				}
 				currentwin = currentwin.parent.window;
 			}
+			if (!controllerFrame && this.init.sjconfig.flags.realmExecution) {
+				controllerFrame = controllerFrameAbove(this.global.window);
+			}
 		}
 		const context: ScramjetContext = {
 			config: this.init.sjconfig,
 			prefix: this.init.prefix,
+			...(this.init.nonce === undefined ? {} : { nonce: this.init.nonce }),
 			cookieJar: this.cookieJar,
 			interface: {
 				getInjectScripts: this.init.yieldGetInjectScripts(
@@ -262,7 +350,7 @@ class ExecutionContextWrapper {
 					this.init.prefix,
 					this.cookieJar,
 					this.init.codecEncode,
-					this.init.codecDecode
+					this.init.codecDecode,
 				),
 				codecEncode: this.init.codecEncode,
 				codecDecode: this.init.codecDecode,
@@ -284,10 +372,11 @@ class ExecutionContextWrapper {
 						...this.init,
 						cookies: this.cookieJar.dump(),
 						// a frame hooked before the proxy serves it anything keeps the
-						// browser's referrer, not this document's
+						// browser's referrer, not this document's, and has no document policy nonce yet
 						referrer: undefined,
+						nonce: undefined,
 					},
-					this
+					this,
 				);
 				return context.client;
 			},
@@ -298,6 +387,7 @@ class ExecutionContextWrapper {
 			window: this.global.window,
 			client: this.client,
 			isTopLevel,
+			nonce: this.init.nonce,
 		};
 		if (controllerFrame)
 			Tap.dispatch(controllerFrame.hooks.init.pre, frameInitContext, {});
