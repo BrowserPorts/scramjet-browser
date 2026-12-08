@@ -83,6 +83,42 @@ export type Config = {
 	codec: Record<"encode" | "decode", (input: string) => string>;
 };
 
+function defaultCodecEncode(url: string): string {
+	if (!url) return url;
+
+	return encodeURIComponent(url);
+}
+
+function defaultCodecDecode(url: string): string {
+	if (!url) return url;
+
+	const decoded = decodeURIComponent(url);
+	// The fork's v2 builds encoded twice. A page still running one across
+	// a deploy can hand over a URL it made, so one that does not yet
+	// start with a scheme is decoded again. Avoid string and regex literals
+	// here because this function is serialized via Function.prototype.toString()
+	// into injected bootstrap scripts where bundle-level decoders do not exist.
+	const first = decoded.charCodeAt(0) | 32;
+	if (first >= 97 && first <= 122) {
+		for (let i = 1; i < decoded.length; i++) {
+			const c = decoded.charCodeAt(i);
+			if (c === 58) return decoded;
+			const lc = c | 32;
+			if (
+				!(
+					(lc >= 97 && lc <= 122) ||
+					(c >= 48 && c <= 57) ||
+					c === 43 ||
+					c === 45 ||
+					c === 46
+				)
+			)
+				break;
+		}
+	}
+	return decodeURIComponent(decoded);
+}
+
 export const config: Config = {
 	prefix: "/~/sj/",
 	scramjetPath: "/scramjet/scramjet.js",
@@ -90,22 +126,8 @@ export const config: Config = {
 	wasmPath: "/scramjet/scramjet.wasm",
 	virtualWasmPath: "scramjet.wasm.js",
 	codec: {
-		encode: (url: string) => {
-			if (!url) return url;
-
-			return encodeURIComponent(url);
-		},
-		decode: (url: string) => {
-			if (!url) return url;
-
-			const decoded = decodeURIComponent(url);
-			// The fork's v2 builds encoded twice. A page still running one across
-			// a deploy can hand over a URL it made, so one that does not yet
-			// start with a scheme is decoded again. There for one release
-			return /^[a-z][a-z0-9+.-]*:/i.test(decoded)
-				? decoded
-				: decodeURIComponent(decoded);
-		},
+		encode: defaultCodecEncode,
+		decode: defaultCodecDecode,
 	},
 };
 
