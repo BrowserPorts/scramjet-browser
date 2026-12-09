@@ -529,6 +529,26 @@ export class Controller {
 			this.scramjetConfig,
 			init.scramjetConfig || {},
 		) as ScramjetConfig;
+		// Always mask this controller's own runtime assets from resource timing
+		// and cleaned stack traces, even if an embedder overrides asset paths
+		// without duplicating them into `scramjetConfig.maskedfiles`.
+		const masked = new Set<string>(this.scramjetConfig.maskedfiles ?? []);
+		for (const asset of [
+			this.config.scramjetPath,
+			this.config.injectPath,
+			this.config.wasmPath,
+		]) {
+			if (!asset) continue;
+			try {
+				masked.add(new URL(asset, location.href).href);
+			} catch {
+				masked.add(asset);
+			}
+		}
+		if (this.config.virtualWasmPath) {
+			masked.add(this.config.virtualWasmPath);
+		}
+		this.scramjetConfig.maskedfiles = Array.from(masked);
 		this.prefix = this.config.prefix + this.id + "/";
 		this.serviceWorkerController = init.serviceworker;
 		if (

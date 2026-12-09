@@ -42,6 +42,10 @@ import {
 } from "@rewriters/html";
 import { rewriteJs } from "@rewriters/js";
 import {
+	cancelSubresourceRelay,
+	maybeRelaySubresourceAttribute,
+} from "@client/uncontrolled";
+import {
 	_Map,
 	_WeakMap,
 	Array_indexOf,
@@ -405,6 +409,10 @@ export class AttributeLayer {
 		) {
 			const integrity = this.get(element, "integrity");
 			if (integrity !== null) this.set(element, "integrity", integrity);
+			if (qualifiedName === "rel" && !this.client.isControlled) {
+				const href = this.get(element, "href");
+				if (href !== null) this.set(element, "href", href);
+			}
 		}
 
 		// A script's block type controls whether its child text is code, data, or
@@ -432,6 +440,14 @@ export class AttributeLayer {
 			return;
 		}
 
+		if (
+			maybeRelaySubresourceAttribute(this.client, element, qualifiedName, value)
+		) {
+			this.changed(element, qualifiedName, value);
+
+			return;
+		}
+
 		const rewritten = rewrite(value);
 		const stripped =
 			rewritten === null && !this.raw.has(element, qualifiedName);
@@ -454,6 +470,8 @@ export class AttributeLayer {
 	/** Remove the attribute and its mirror together. */
 	remove(element: Element, qualifiedName: string): void {
 		if (isInternalAttribute(qualifiedName)) return;
+
+		cancelSubresourceRelay(this.client, element, qualifiedName);
 
 		// unconditionally, and both halves: a rule that removes the attribute
 		// outright (`nonce`, `sandbox`) leaves nothing but the mirror behind, and

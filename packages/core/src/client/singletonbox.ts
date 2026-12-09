@@ -10,6 +10,7 @@ import {
 	String_slice,
 	_WeakMap,
 	_Map,
+	_Set,
 	_WeakSet,
 	Object_create,
 	Function_hasInstance,
@@ -45,7 +46,19 @@ export class SingletonBox {
 		[],
 	);
 	taggedHeaders: _WeakSet<Headers> = new _WeakSet();
+	/** Headers of relayed fetch responses, which must enforce the immutable guard. */
+	immutableHeaders: _WeakSet<Headers> = new _WeakSet();
 	taggedResponses: _WeakSet<Response> = new _WeakSet();
+	/** Metadata for responses relayed from a controlled ancestor into an uncontrolled frame. */
+	relayedResponses: _WeakMap<
+		Response,
+		{ url: string; redirected: boolean; type: ResponseType }
+	> = new _WeakMap();
+	/** Per-viewer cache of cross-origin WindowProxy wrappers (keyed by target Window). */
+	crossOriginWindowCaches: _WeakMap<ScramjetClient, _WeakMap<Window, Window>> =
+		new _WeakMap();
+	/** Reverse map from cross-origin WindowProxy wrapper to the real target Window. */
+	crossOriginWindows: _WeakMap<object, Window> = new _WeakMap();
 	/** Native policy option callbacks, shared across realms like the policies. */
 	trustedTypeCallbacks: _WeakMap<object, Record<string, unknown>> =
 		new _WeakMap();
@@ -171,6 +184,12 @@ export class SingletonBox {
 	eventhandlers: _WeakMap<object, (...args: any) => any> = new _WeakMap();
 
 	unproxy: _WeakMap<object, any> = new _WeakMap();
+	ancestorLists: _WeakMap<DOMStringList, string[]> = new _WeakMap();
+	/**
+	 * Raw proxy-space URLs fetched on behalf of uncontrolled subframes through a
+	 * controlled ancestor, hidden from the ancestor's resource timing timeline.
+	 */
+	relayedPerformanceUrls: _Set<string> = new _Set();
 
 	socketmap: _WeakMap<WebSocket, FakeWebSocketState> = new _WeakMap();
 	socketstreammap: _WeakMap<WebSocketStream, FakeWebSocketStreamState> =

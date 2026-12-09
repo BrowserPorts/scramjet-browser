@@ -5,14 +5,14 @@ use oxc::{
 	allocator::{Allocator, StringBuilder},
 	ast::ast::{
 		AssignmentExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
-		AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BinaryExpression, BinaryOperator, BindingPattern,
+		AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, BindingPattern,
 		BindingPatternKind, BindingProperty, CallExpression, ChainElement, ComputedMemberExpression,
 		WithStatement,
 		DebuggerStatement, ExportAllDeclaration, ExportNamedDeclaration, Expression, ForStatement,
 		ForStatementInit, ForStatementLeft, FormalParameter, FunctionBody, IdentifierReference,
 		ImportDeclaration, ImportExpression, MemberExpression, MetaProperty, NewExpression,
 		ObjectAssignmentTarget, ObjectExpression, ObjectPattern, ObjectPropertyKind,
-		PrivateIdentifier, PropertyKey, ReturnStatement, SimpleAssignmentTarget, Statement,
+		PrivateIdentifier, PropertyKey, PropertyKind, ReturnStatement, SimpleAssignmentTarget, Statement,
 		StringLiteral, ThisExpression, UnaryExpression, UnaryOperator, UpdateExpression,
 		VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
 	},
@@ -647,17 +647,6 @@ where
 		self.with_depth -= 1;
 	}
 
-	#[coverage_checked(BinaryExpression)]
-	fn visit_binary_expression(&mut self, it: &BinaryExpression<'data>) {
-		if matches!(it.operator, BinaryOperator::In) {
-			// a membership test has to look the key up in the same namespace as a computed read or write
-			// of it, or a remapped key such as `"location" in window` is found under two names
-			self.handle_computed_property(&it.left, true);
-		}
-
-		walk::walk_binary_expression(self, it);
-	}
-
 	#[coverage_checked(DebuggerStatement)]
 	fn visit_debugger_statement(&mut self, it: &DebuggerStatement) {
 		// take debugger statements out entirely. some sites will spam debugger as an anti-debugging measure, and we don't want that!
@@ -892,19 +881,38 @@ where
 
 	#[coverage_checked(ObjectExpression)]
 	fn visit_object_expression(&mut self, it: &ObjectExpression<'data>) {
+		// An object literal with a non-computed `__proto__: expr` property may
+		// produce a null-prototype object at runtime; wrap it so `wrap.ts` can
+		// install the non-enumerable property accessors on it.
+		let has_proto_setter = it.properties.iter().any(|prop| {
+			let ObjectPropertyKind::ObjectProperty(p) = prop else {
+				return false;
+			};
+			if p.computed || p.shorthand || p.method || p.kind != PropertyKind::Init {
+				return false;
+			}
+			match &p.key {
+				PropertyKey::StaticIdentifier(id) => id.name == "__proto__",
+				PropertyKey::StringLiteral(s) => s.value == "__proto__",
+				_ => false,
+			}
+		});
+		if has_proto_setter {
+			self.jschanges.add(rewrite!(it.span, WrapNullProto));
+		}
+
 		for prop in &it.properties {
 			if let ObjectPropertyKind::ObjectProperty(p) = prop
-				&& let Expression::Identifier(s) = &p.value
-				&& UNSAFE_GLOBALS.contains(&s.name.to_string().as_str())
 				&& p.shorthand
+				&& let Expression::Identifier(s) = &p.value
+				&& UNSAFE_GLOBALS.contains(&s.name.as_str())
 			{
 				self.jschanges
 					.add(rewrite!(s.span, ShorthandObj { name: s.name }));
-				return;
+				continue;
 			}
+			walk::walk_object_property_kind(self, prop);
 		}
-
-		walk::walk_object_expression(self, it);
 	}
 
 	#[coverage_checked(Function)]
@@ -1058,6 +1066,88 @@ where
 					// `typeof (location)` / `typeof location.href` / `typeof function()`
 					// this is safe to rewrite
 				}
+			}
+		} else if matches!(it.operator, UnaryOperator::Delete) {
+			// `delete obj.top` / `delete obj["top"]` / `delete obj?.top` only returns a boolean and
+			// cannot expose an unsafe global. Rewriting the outermost property key to `$scramjet__top`
+			// would fail to delete the real property (and on a null-prototype object would delete the
+			// accessor instead). Still walk the base object and computed key expression so nested
+			// references like `delete window.parent.top` or `delete o[window.location.hash]` rewrite.
+			match it.argument.get_inner_expression() {
+				Expression::StaticMemberExpression(s) => {
+					if !s.optional
+						&& !self.split_members.contains(&s.span)
+						&& self.short_circuited_call(&s.object)
+					{
+						self.jschanges.add(rewrite!(
+							Span::new(s.object.span().end, s.property.span.start),
+							OptionalLink { opener: "?." }
+						));
+					}
+					self.visit_expression(&s.object);
+					audit_skip!(
+						it.argument,
+						"delete target property name cannot leak an unsafe global"
+					);
+					return;
+				}
+				Expression::ComputedMemberExpression(c) => {
+					if !c.optional
+						&& !self.split_members.contains(&c.span)
+						&& self.short_circuited_call(&c.object)
+					{
+						self.jschanges.add(rewrite!(
+							Span::new(c.object.span().end, c.expression.span().start),
+							OptionalLink { opener: "?.[" }
+						));
+					}
+					self.visit_expression(&c.object);
+					self.visit_expression(&c.expression);
+					audit_skip!(
+						it.argument,
+						"delete computed key is not wrapped; base and key expressions are still visited"
+					);
+					return;
+				}
+				Expression::ChainExpression(chain) => match &chain.expression {
+					ChainElement::StaticMemberExpression(s) => {
+						if !s.optional
+							&& !self.split_members.contains(&s.span)
+							&& self.short_circuited_call(&s.object)
+						{
+							self.jschanges.add(rewrite!(
+								Span::new(s.object.span().end, s.property.span.start),
+								OptionalLink { opener: "?." }
+							));
+						}
+						self.visit_expression(&s.object);
+						audit_skip!(
+							it.argument,
+							"delete optional static member target property name cannot leak an unsafe global"
+						);
+						return;
+					}
+					ChainElement::ComputedMemberExpression(c) => {
+						if !c.optional
+							&& !self.split_members.contains(&c.span)
+							&& self.short_circuited_call(&c.object)
+						{
+							self.jschanges.add(rewrite!(
+								Span::new(c.object.span().end, c.expression.span().start),
+								OptionalLink { opener: "?.[" }
+							));
+						}
+						self.visit_expression(&c.object);
+						self.visit_expression(&c.expression);
+						audit_skip!(
+							it.argument,
+							"delete optional computed key is not wrapped; base and key expressions are still visited"
+						);
+						return;
+					}
+					_ => {}
+				},
+				_ => {}
 			}
 		}
 		walk::walk_unary_expression(self, it);

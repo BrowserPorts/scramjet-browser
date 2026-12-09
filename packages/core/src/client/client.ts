@@ -79,6 +79,7 @@ import {
 } from "./webidl";
 import { createIndirectEval } from "./shared/eval";
 import { NativeErrors } from "./nativeerror";
+import { observeUncontrolledDocument } from "./uncontrolled";
 
 // https://github.com/Microsoft/TypeScript/issues/27024#issuecomment-421529650
 type IfEquals<T, U, Y = unknown, N = never> =
@@ -397,6 +398,20 @@ export class ScramjetClient {
 	private readonly creator: ScramjetClient | null;
 	/** whether this document's frame sandbox forces it into an opaque origin */
 	private readonly sandboxedOrigin: boolean;
+	/** whether this document is inside a sandboxed iframe (with any flags) */
+	readonly isSandboxed: boolean;
+	/** whether sandbox flags permit navigating the top-level browsing context */
+	readonly allowTopNavigation: boolean;
+	/** whether sandbox flags permit navigating top with transient user activation */
+	readonly allowTopNavigationByUserActivation: boolean;
+	/** Native URL object-URL methods from this realm, saved before any hooking. */
+	private nativeUrlCtor: typeof URL | null = null;
+	private nativeCreateObjectUrlFn:
+		| ((obj: Blob | MediaSource) => string)
+		| null = null;
+	private nativeRevokeObjectUrlFn: ((url: string) => void) | null = null;
+	/** Active `new.target` during an `@Constructor` body invocation. */
+	activeNewTarget: any = null;
 	serviceWorker: ServiceWorkerContainer;
 	bare: BareCompatibleClient;
 	/** builds errors a page cannot tell from the browser's own */
@@ -426,6 +441,9 @@ export class ScramjetClient {
 	 * srcdoc, a worker), whose referrer the browser keeps.
 	 */
 	documentReferrer?: string;
+
+	/** Installed Window.postMessage interceptor, saved for cross-origin WindowProxy calls. */
+	postMessageFn: AnyFunction | null = null;
 
 	/** Assigned by {@link SingletonBox.registerClient}. */
 	id: string;
@@ -562,6 +580,40 @@ export class ScramjetClient {
 		};
 		walkGlobal(this.global);
 		this.nativeStore.set("window", globals);
+
+		const urlCtor = this.global.URL;
+		if (typeof urlCtor === "function") {
+			this.nativeUrlCtor = urlCtor;
+			const createDesc = Object_getOwnPropertyDescriptor(
+				urlCtor,
+				"createObjectURL",
+			);
+			const revokeDesc = Object_getOwnPropertyDescriptor(
+				urlCtor,
+				"revokeObjectURL",
+			);
+			if (typeof createDesc?.value === "function") {
+				this.nativeCreateObjectUrlFn = createDesc.value;
+			}
+			if (typeof revokeDesc?.value === "function") {
+				this.nativeRevokeObjectUrlFn = revokeDesc.value;
+			}
+		}
+	}
+
+	/** Create a `blob:` URL owned by this client's own document/realm. */
+	createNativeObjectURL(blob: Blob): string | null {
+		if (!this.nativeUrlCtor || !this.nativeCreateObjectUrlFn) return null;
+
+		return Reflect_apply(this.nativeCreateObjectUrlFn, this.nativeUrlCtor, [
+			blob,
+		]);
+	}
+
+	/** Revoke a `blob:` URL using this client's own native `URL.revokeObjectURL`. */
+	revokeNativeObjectURL(url: string): void {
+		if (!this.nativeUrlCtor || !this.nativeRevokeObjectUrlFn) return;
+		Reflect_apply(this.nativeRevokeObjectUrlFn, this.nativeUrlCtor, [url]);
 	}
 
 	constructor(
@@ -610,7 +662,12 @@ export class ScramjetClient {
 		this.creatorOrigin = creator ? creator.siteOrigin : null;
 		this.creatorOriginKey = creator ? creator.originKey : null;
 		this.creator = creator;
-		this.sandboxedOrigin = this.captureSandboxedOrigin();
+		const sandboxFlags = this.captureSandboxFlags();
+		this.sandboxedOrigin = sandboxFlags.sandboxedOrigin;
+		this.isSandboxed = sandboxFlags.isSandboxed;
+		this.allowTopNavigation = sandboxFlags.allowTopNavigation;
+		this.allowTopNavigationByUserActivation =
+			sandboxFlags.allowTopNavigationByUserActivation;
 
 		this.bare = new BareCompatibleClient(init.transport);
 
@@ -687,6 +744,9 @@ export class ScramjetClient {
 					throw new Error("parentFrameName was called from a worker?");
 
 				return client.isEmulatedTop ? client.frameName() : "_parent";
+			},
+			get uncontrolledSubresources() {
+				return !client.isControlled;
 			},
 		};
 		this.locationProxy = createLocationProxy(this, global);
@@ -778,6 +838,10 @@ export class ScramjetClient {
 		};
 
 		this.hooked = true;
+
+		if (iswindow && !this.isControlled) {
+			observeUncontrolledDocument(this, this.global as Self);
+		}
 	}
 
 	/**
@@ -914,6 +978,7 @@ export class ScramjetClient {
 	 * {@link scopeOrigin} hands out.
 	 */
 	get siteOrigin(): string | null {
+		if (this.sandboxedOrigin) return "null";
 		const url = this.url;
 		// fragments preserve the document's inherited origin
 		if (isAboutBlankOrSrcdoc(url)) return this.creatorOrigin;
@@ -1016,21 +1081,59 @@ export class ScramjetClient {
 	 *
 	 * https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-origin-browsing-context-flag
 	 */
-	private captureSandboxedOrigin(): boolean {
-		if (!iswindow) return false;
+	private captureSandboxFlags(): {
+		sandboxedOrigin: boolean;
+		isSandboxed: boolean;
+		allowTopNavigation: boolean;
+		allowTopNavigationByUserActivation: boolean;
+	} {
+		const unsandboxed = {
+			sandboxedOrigin: false,
+			isSandboxed: false,
+			allowTopNavigation: true,
+			allowTopNavigationByUserActivation: true,
+		};
+		if (!iswindow) return unsandboxed;
 
 		// https://html.spec.whatwg.org/multipage/browsers.html#determining-the-creation-sandboxing-flags
 		// the parent document's active flags are inherited whatever the frame's
-		// own attribute says, and an `allow-same-origin` on it cannot lift them
+		// own attribute says, and an allow-* token on the child cannot lift them
 		const parent = this.parentFrame();
-		if (typeof parent === "object" && parent.sandboxedOrigin) return true;
+		const parentSandboxed = typeof parent === "object" && parent.isSandboxed;
+		let sandboxedOrigin = typeof parent === "object" && parent.sandboxedOrigin;
+		let isSandboxed = parentSandboxed;
+		let allowTopNavigation =
+			typeof parent === "object" ? parent.allowTopNavigation : true;
+		let allowTopNavigationByUserActivation =
+			typeof parent === "object"
+				? parent.allowTopNavigationByUserActivation
+				: true;
 
 		try {
 			const frame = new this.native.window(this.global).frameElement;
-			if (!frame) return false;
+			if (!frame) {
+				return {
+					sandboxedOrigin,
+					isSandboxed,
+					allowTopNavigation,
+					allowTopNavigationByUserActivation,
+				};
+			}
 
 			const sandbox = this.attributes.get(frame, "sandbox");
-			if (sandbox === null) return false;
+			if (sandbox === null) {
+				return {
+					sandboxedOrigin,
+					isSandboxed,
+					allowTopNavigation,
+					allowTopNavigationByUserActivation,
+				};
+			}
+
+			isSandboxed = true;
+			let hasSameOrigin = false;
+			let hasTopNav = false;
+			let hasTopNavByActivation = false;
 
 			// an unordered set of ASCII-whitespace-separated, ASCII
 			// case-insensitive tokens
@@ -1039,12 +1142,30 @@ export class ScramjetClient {
 				new _RegExp("[\\t\\n\\f\\r ]+"),
 			);
 			for (const token of drain(tokens)) {
-				if (token === "allow-same-origin") return false;
+				if (token === "allow-same-origin") hasSameOrigin = true;
+				else if (token === "allow-top-navigation") hasTopNav = true;
+				else if (token === "allow-top-navigation-by-user-activation") {
+					hasTopNavByActivation = true;
+				}
 			}
 
-			return true;
+			if (!hasSameOrigin) sandboxedOrigin = true;
+			if (!hasTopNav) allowTopNavigation = false;
+			if (!hasTopNavByActivation) allowTopNavigationByUserActivation = false;
+
+			return {
+				sandboxedOrigin,
+				isSandboxed,
+				allowTopNavigation,
+				allowTopNavigationByUserActivation,
+			};
 		} catch {
-			return false;
+			return {
+				sandboxedOrigin,
+				isSandboxed,
+				allowTopNavigation,
+				allowTopNavigationByUserActivation,
+			};
 		}
 	}
 
@@ -1999,8 +2120,16 @@ return { apply, construct };
 										});
 
 							// `construct` is the body's `this`, which is what makes
-							// the `new this()` syntax work
-							const constructed = tramp.apply(value, construct, args);
+							// the `new this()` syntax work; `activeNewTarget` exposes
+							// the real `newTarget` for cross-realm construction relays.
+							const prevNewTarget = this.activeNewTarget;
+							this.activeNewTarget = newTarget;
+							let constructed: any;
+							try {
+								constructed = tramp.apply(value, construct, args);
+							} finally {
+								this.activeNewTarget = prevNewTarget;
+							}
 
 							// a `@Constructor` body that returns nothing means
 							// "construct normally with the arguments as coerced",
@@ -2069,6 +2198,48 @@ return { apply, construct };
 
 	unrewriteUrl(url: string | URL): string {
 		return unrewriteUrl(url, this.context);
+	}
+
+	/**
+	 * Whether this execution context is controlled by the proxy's service
+	 * worker. Initial empty `about:blank` documents and `srcdoc` documents
+	 * created inside them have no service worker controller in Chromium.
+	 */
+	get isControlled(): boolean {
+		if (!iswindow) return true;
+		if (!this.serviceWorker) return false;
+		try {
+			return (
+				new this.native.ServiceWorkerContainer(this.serviceWorker)
+					.controller !== null
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The nearest ScramjetClient in this document's creator or ancestor chain
+	 * that is controlled by the service worker, or null if none is.
+	 */
+	controlledClient(): ScramjetClient | null {
+		if (this.isControlled) return this;
+
+		let current: ScramjetClient | null = this.creator;
+		for (let i = 0; i < 32 && current; i++) {
+			if (current.isControlled) return current;
+			current = current.creator;
+		}
+
+		// eslint-disable-next-line @typescript-eslint/no-this-alias
+		let frame: ScramjetClient | "top" | "unreachable" | "foreign" = this;
+		for (let i = 0; i < 32; i++) {
+			frame = frame.parentFrame();
+			if (typeof frame !== "object") break;
+			if (frame.isControlled) return frame;
+		}
+
+		return null;
 	}
 
 	/**

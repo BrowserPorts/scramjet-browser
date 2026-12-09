@@ -14,8 +14,10 @@ import { parseDeclarativeRefresh } from "./refresh";
 import {
 	_URL,
 	String_charCodeAt,
+	String_startsWith,
 	String_substring,
 	String_toLowerCase,
+	String_trim,
 } from "./snapshot";
 
 /**
@@ -92,22 +94,40 @@ export const htmlRules: {
 		value: string,
 		context: ScramjetContext,
 		meta: URLMeta,
-		getAttr: (name: string) => string | null
+		getAttr: (name: string) => string | null,
 	) => string | null;
 }[] = [
 	{
 		fn: (value, context, meta) => rewriteUrl(value, context, meta),
 
-		// url rewrites
-		src: ["embed", "img", "frame", "input", "track"],
+		// url rewrites (non-subresource or navigation/embed elements)
+		src: ["embed", "frame", "input"],
 		href: ["image"],
 		data: ["object"],
 		action: ["form"],
 		formaction: ["button", "input", "textarea", "submit"],
-		poster: ["video"],
 		// `image` exists in both vocabularies; the SVG one also takes the
 		// legacy spelling
 		"xlink:href": ["image"],
+	},
+	{
+		fn: (value, context, meta) => {
+			if (meta.uncontrolledSubresources && String_trim(value) === "") {
+				return "";
+			}
+			const rewritten = rewriteUrl(value, context, meta);
+			if (
+				meta.uncontrolledSubresources &&
+				String_startsWith(rewritten, context.prefix.href)
+			) {
+				return null;
+			}
+
+			return rewritten;
+		},
+
+		src: ["img", "track"],
+		poster: ["video"],
 	},
 	{
 		// https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
@@ -165,13 +185,41 @@ export const htmlRules: {
 	},
 	{
 		fn: (value, context, meta, getAttr) => {
+			if (meta.uncontrolledSubresources && String_trim(value) === "") {
+				const rel = getAttr("rel");
+				if (
+					rel === null ||
+					hasRelToken(rel, "stylesheet") ||
+					hasRelToken(rel, "icon")
+				) {
+					return "";
+				}
+			}
 			const isModule =
 				getAttr("type")?.toLowerCase() === "module" ||
 				getAttr("rel")?.toLowerCase() === "modulepreload";
 
-			return rewriteUrl(value, context, meta, {
+			const rewritten = rewriteUrl(value, context, meta, {
 				isModule,
 			});
+			if (
+				meta.uncontrolledSubresources &&
+				String_startsWith(rewritten, context.prefix.href)
+			) {
+				const rel = getAttr("rel");
+				// Strip live src on <script> and live href on stylesheet/icon <link>
+				// so the uncontrolled document's parser does not ask the host origin;
+				// uncontrolled.ts relays them through a controlled ancestor's fetch.
+				if (
+					rel === null ||
+					hasRelToken(rel, "stylesheet") ||
+					hasRelToken(rel, "icon")
+				) {
+					return null;
+				}
+			}
+
+			return rewritten;
 		},
 
 		src: ["script"],
@@ -207,8 +255,19 @@ export const htmlRules: {
 				if (context.codec) return value;
 				return unrewriteBlob(value, context, meta);
 			}
+			if (meta.uncontrolledSubresources && String_trim(value) === "") {
+				return "";
+			}
 
-			return rewriteUrl(value, context, meta);
+			const rewritten = rewriteUrl(value, context, meta);
+			if (
+				meta.uncontrolledSubresources &&
+				String_startsWith(rewritten, context.prefix.href)
+			) {
+				return null;
+			}
+
+			return rewritten;
 		},
 		src: ["video", "audio", "source"],
 	},
@@ -238,7 +297,14 @@ export const htmlRules: {
 		credentialless: ["iframe"],
 	},
 	{
-		fn: (value, context, meta) => rewriteSrcset(value, context, meta),
+		fn: (value, context, meta) => {
+			// In uncontrolled documents, strip srcset/imagesrcset so <img> falls
+			// back cleanly to the relayed `src` instead of requesting proxy paths
+			// directly from the host origin.
+			if (meta.uncontrolledSubresources) return null;
+
+			return rewriteSrcset(value, context, meta);
+		},
 
 		// srcset
 		srcset: ["img", "source"],
@@ -256,13 +322,14 @@ export const htmlRules: {
 					topFrameName: meta.topFrameName,
 					parentFrameName: meta.parentFrameName,
 					initiatorOrigin: meta.initiatorOrigin,
+					uncontrolledSubresources: meta.uncontrolledSubresources,
 				},
 				{
 					loadScripts: true,
 					inline: true,
 					source: meta.origin.href,
 					apisource: "set HTMLIFrameElement.prototype.srcdoc",
-				}
+				},
 			),
 
 		// srcdoc

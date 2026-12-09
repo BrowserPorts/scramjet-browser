@@ -2,6 +2,8 @@ import { messageFields } from "@/runtime-identity";
 import { iswindow } from "@client/entry";
 import { Arguments, Returns } from "@client/webidl";
 import { ScramjetClient, type Trap } from "@client/index";
+import { wrapWindowFor } from "@client/crossorigin";
+import { serializeOriginKey } from "@client/shared/postmessage";
 import {
 	readAddEventListenerOptions,
 	readEventListenerOptions,
@@ -14,16 +16,66 @@ import {
 	Object_keys,
 	Reflect_apply,
 	Reflect_get,
+	String,
 	String_indexOf,
 	String_startsWith,
 	String_substring,
 	_Map,
+	_URL,
 	_WeakMap,
 	drain,
 	Array_includes,
 } from "@/shared/snapshot";
 
 export default function (client: ScramjetClient, self: Self) {
+	/**
+	 * Verifies that `data` is a genuine Scramjet postMessage envelope rather
+	 * than a forged object sent from a real cross-origin or non-Scramjet sender.
+	 */
+	const isAuthenticatedEnvelope = (
+		event: MessageEvent,
+		data: unknown,
+	): boolean => {
+		if (
+			typeof data !== "object" ||
+			data === null ||
+			!Object_hasOwn(data, messageFields.type)
+		) {
+			return false;
+		}
+		const record = data as Record<string, unknown>;
+		const msgType = record[messageFields.type];
+		const nativeOrigin = event.origin;
+		const nativeSource = event.source;
+
+		if (msgType === "worker") {
+			return nativeOrigin === "" && nativeSource === null;
+		}
+
+		if (msgType === "window") {
+			if (nativeOrigin !== client.context.prefix.origin) return false;
+
+			if (nativeSource !== null) {
+				return (
+					client.box.globals.has(nativeSource as unknown as Self) ||
+					(Object_hasOwn(data, messageFields.source) &&
+						client.box.senderOf(record[messageFields.source]) !== undefined)
+				);
+			}
+
+			// BroadcastChannel messages carry proxy origin and null source.
+			const target = event.target;
+
+			return (
+				target !== null &&
+				typeof self.BroadcastChannel === "function" &&
+				client.box.instanceof(target, "BroadcastChannel")
+			);
+		}
+
+		return false;
+	};
+
 	const handlers = {
 		message: {
 			init(this: MessageEvent) {
@@ -36,48 +88,42 @@ export default function (client: ScramjetClient, self: Self) {
 			props: {
 				source(this: MessageEvent) {
 					const data = this.data;
+					const authenticated = isAuthenticatedEnvelope(this, data);
 					// A message of the realm names the window that posted it, as the browser
 					// would if the call had been made by that window's own code
-					if (
-						typeof data === "object" &&
-						data !== null &&
-						Object_hasOwn(data, messageFields.source)
-					) {
+					if (authenticated && Object_hasOwn(data, messageFields.source)) {
 						const sender = client.box.senderOf(data[messageFields.source]);
-						if (sender) return sender;
+						if (sender) return wrapWindowFor(client, sender);
 					}
 
-					if (this.source === null) return null;
+					const nativeSource = this.source;
+					if (nativeSource === null) return null;
 
-					if (
-						typeof data === "object" &&
-						data !== null &&
-						Object_hasOwn(data, messageFields.type)
-					) {
+					if (authenticated && Object_hasOwn(data, messageFields.clientId)) {
 						const cl = client.box.clientIds.get(data[messageFields.clientId]);
-						// a sender whose client has since gone - its document
-						// navigated away - leaves nothing better than the native
-						if (cl) return cl.global;
+						if (cl) {
+							return wrapWindowFor(client, cl.global as unknown as Window);
+						}
 					}
 
-					return this.source;
+					if (client.box.globals.has(nativeSource as unknown as Self)) {
+						return wrapWindowFor(client, nativeSource as Window);
+					}
+
+					return nativeSource;
 				},
 				/**
 				 * The *sender's* origin, fixed when the message was posted.
 				 *
 				 * `postmessage.ts` stamps every message it sends with a
-				 * type field saying which shape it is, so that is
-				 * what gets read here rather than guessing from whether an
-				 * origin happens to be present.
+				 * type field saying which shape it is, and
+				 * `isAuthenticatedEnvelope` checks that the event actually came
+				 * from a Scramjet realm before trusting the envelope fields.
 				 */
 				origin(this: MessageEvent) {
 					const data = this.data;
 
-					if (
-						typeof data === "object" &&
-						data !== null &&
-						Object_hasOwn(data, messageFields.type)
-					) {
+					if (isAuthenticatedEnvelope(this, data)) {
 						// ports, workers and a worker's own `postMessage` carry no
 						// origin, and neither does the event a browser fires for
 						// them - it is the empty string
@@ -87,17 +133,50 @@ export default function (client: ScramjetClient, self: Self) {
 							return data[messageFields.origin];
 					}
 
-					// not one of ours: a control message from the service worker or
-					// the embedder. its native origin is the *proxy's*, so that is
-					// the one answer we must not give; the site's own leaks nothing
-					return client.url.origin;
+					// EventSource messages carry the origin of the stream's own URL,
+					// not the document's.
+					const target = this.target;
+					if (
+						target !== null &&
+						typeof self.EventSource === "function" &&
+						client.box.instanceof(target, "EventSource")
+					) {
+						try {
+							const rawUrl = String(
+								new client.native.EventSource(target as EventSource).url,
+							);
+							const unrewritten = String_startsWith(
+								rawUrl,
+								client.context.prefix.href,
+							)
+								? client.unrewriteUrl(rawUrl)
+								: rawUrl;
+
+							return new _URL(unrewritten).origin;
+						} catch {
+							// fall through to default origin handling
+						}
+					}
+
+					// Not a Scramjet envelope (e.g. a raw MessagePort, Worker,
+					// browser extension, or real cross-origin message). Preserve ""
+					// and any non-proxy origin verbatim; only mask the proxy's own
+					// origin to this document's origin.
+					const nativeOrigin = this.origin;
+					if (
+						nativeOrigin === "" ||
+						nativeOrigin !== client.context.prefix.origin
+					) {
+						return nativeOrigin;
+					}
+
+					return serializeOriginKey(client.originKey);
 				},
 				data(this: MessageEvent) {
 					const data = this.data;
 
 					if (
-						typeof data === "object" &&
-						data !== null &&
+						isAuthenticatedEnvelope(this, data) &&
 						Object_hasOwn(data, messageFields.data)
 					)
 						return data[messageFields.data];

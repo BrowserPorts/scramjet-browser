@@ -64,6 +64,8 @@ pub enum JsChangeType<'alloc: 'data, 'data> {
 	WrapFnRight {
 		enclose: bool,
 	},
+	/// insert `,1)`
+	WrapNullProtoRight,
 
 	WrapPropertyLeft {
 		enclose: bool,
@@ -208,6 +210,7 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 			} else {
 				transforms![")"]
 			}),
+			Ty::WrapNullProtoRight => LL::insert(transforms![",1)"]),
 			Ty::WrapPropertyLeft { enclose } => LL::insert(if enclose {
 				transforms!["(", &cfg.wrappropertyfn, "(("]
 			} else {
@@ -469,8 +472,8 @@ impl Ord for JsChange<'_, '_> {
 				(_, Ty::CleanFunction { .. }) => Ordering::Greater,
 				(Ty::ScramErrFn { .. }, _) => Ordering::Less,
 				(_, Ty::ScramErrFn { .. }) => Ordering::Greater,
-				(Ty::WrapFnRight { .. }, _) => Ordering::Less,
-				(_, Ty::WrapFnRight { .. }) => Ordering::Greater,
+				(Ty::WrapFnRight { .. } | Ty::WrapNullProtoRight, _) => Ordering::Less,
+				(_, Ty::WrapFnRight { .. } | Ty::WrapNullProtoRight) => Ordering::Greater,
 				// an insert at this position has to land before a replace that
 				// consumes text starting here, or the cursor moves past it and
 				// the insert can no longer be applied. Two rewrites meeting at

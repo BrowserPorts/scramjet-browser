@@ -14,6 +14,12 @@ import { ScramjetClient } from "@client/index";
 import { hasClient } from "@client/clients";
 import { Arguments, Returns, Type } from "@client/webidl";
 import { SCRAMJETCLIENT } from "@/symbols";
+import { isCrossOriginTargetUrl, wrapWindowFor } from "@client/crossorigin";
+import {
+	String_charCodeAt,
+	String_substring,
+	String_toLowerCase,
+} from "@/shared/snapshot";
 
 export default function (client: ScramjetClient, self: Self) {
 	/**
@@ -43,6 +49,45 @@ export default function (client: ScramjetClient, self: Self) {
 		return realwin;
 	};
 
+	const isSandboxedOpaque = (frame: HTMLElement): boolean => {
+		const sandbox = client.attributes.get(frame, "sandbox");
+		if (sandbox === null) return false;
+		const lower = String_toLowerCase(sandbox);
+		let start = 0;
+		for (let i = 0; i <= lower.length; i++) {
+			const c = i < lower.length ? String_charCodeAt(lower, i) : 0x20;
+			if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d) {
+				if (
+					i > start &&
+					String_substring(lower, start, i) === "allow-same-origin"
+				) {
+					return false;
+				}
+				start = i + 1;
+			}
+		}
+
+		return true;
+	};
+
+	const frameTargetsCrossOrigin = (
+		frame: HTMLElement,
+		urlAttr: "src" | "data" = "src",
+	): boolean => {
+		if (isSandboxedOpaque(frame)) return true;
+
+		return isCrossOriginTargetUrl(
+			client,
+			client.attributes.get(frame, urlAttr),
+		);
+	};
+
+	const isCrossOriginWindow = (realwin: Window): boolean => {
+		const childClient = client.box.globals.get(realwin as unknown as Self);
+
+		return !!childClient && childClient.originKey !== client.originKey;
+	};
+
 	/** The child's document, by way of its window, which is what carries the client. */
 	const contentDocument = (
 		realwin: Window | null,
@@ -50,9 +95,10 @@ export default function (client: ScramjetClient, self: Self) {
 		native: Document | null,
 	): Document | null => {
 		if (!hook(realwin, frame)) return native;
+		if (isCrossOriginWindow(realwin!)) return null;
 
 		try {
-			return realwin.document;
+			return realwin!.document;
 		} catch {
 			return native;
 		}
@@ -62,7 +108,11 @@ export default function (client: ScramjetClient, self: Self) {
 		class extends HTMLIFrameElement {
 			@Type("WindowProxy?")
 			get contentWindow(): Window | null {
-				return hook(super.contentWindow, this);
+				return wrapWindowFor(
+					client,
+					hook(super.contentWindow, this),
+					frameTargetsCrossOrigin(this),
+				);
 			}
 
 			@Type("Document?")
@@ -97,7 +147,11 @@ export default function (client: ScramjetClient, self: Self) {
 		class extends HTMLObjectElement {
 			@Type("WindowProxy?")
 			get contentWindow(): Window | null {
-				return hook(super.contentWindow, this);
+				return wrapWindowFor(
+					client,
+					hook(super.contentWindow, this),
+					frameTargetsCrossOrigin(this, "data"),
+				);
 			}
 
 			@Type("Document?")
@@ -138,6 +192,7 @@ export default function (client: ScramjetClient, self: Self) {
 				const view = document.defaultView;
 				if (!view) return document;
 				hook(view, this);
+				if (isCrossOriginWindow(view)) return null;
 
 				return view.document;
 			}
@@ -149,7 +204,7 @@ export default function (client: ScramjetClient, self: Self) {
 			class extends HTMLFrameElement {
 				@Type("WindowProxy?")
 				get contentWindow(): Window | null {
-					return hook(super.contentWindow, this);
+					return wrapWindowFor(client, hook(super.contentWindow, this));
 				}
 
 				@Type("Document?")

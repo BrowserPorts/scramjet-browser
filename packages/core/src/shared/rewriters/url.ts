@@ -68,6 +68,13 @@ export type URLMeta = {
 	 * `origin` - the stylesheet's - is still their referrer's.
 	 */
 	initiatorOrigin?: string;
+	/**
+	 * True when the HTML being rewritten will be parsed in a document not
+	 * controlled by the service worker (such as an initial `about:blank` or a
+	 * `srcdoc` inside one), so subresource URL attributes are left mirrored
+	 * only and relayed through a controlled ancestor's fetch on load.
+	 */
+	uncontrolledSubresources?: boolean;
 };
 
 /**

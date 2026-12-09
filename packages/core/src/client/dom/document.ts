@@ -12,6 +12,7 @@ import {
 import { SCRAMJETCLIENT } from "@/symbols";
 import { getClient } from "@client/clients";
 import { openWindowSteps } from "@client/helpers";
+import { isCrossOriginTargetUrl, wrapWindowFor } from "@client/crossorigin";
 import { Arguments, Returns, Type } from "@client/webidl";
 import { rewriteAttributeSelectors } from "@client/selectors";
 
@@ -59,12 +60,18 @@ export default function (client: ScramjetClient, self: Self) {
 					// the steps below never touch the receiver, so brand check now
 					void super.URL;
 
-					return openWindowSteps(
+					const opened = openWindowSteps(
 						client,
 						nativeGlobal.open,
 						args[0],
 						args[1],
 						args[2],
+					);
+
+					return wrapWindowFor(
+						client,
+						opened,
+						isCrossOriginTargetUrl(client, args[0]),
 					) as unknown as Document;
 				}
 

@@ -1,11 +1,15 @@
 import { iswindow } from "@client/entry";
 import { SCRAMJETCLIENT } from "@/symbols";
-import { ScramjetClient } from "@client/index";
+import { getClient, ScramjetClient } from "@client/index";
+import { wrapWindowFor } from "@client/crossorigin";
 // import { argdbg } from "@client/shared/err";
 import {
 	Object_defineProperty,
 	Object_getOwnPropertyDescriptor,
+	Object_getPrototypeOf,
+	Reflect_apply,
 	Reflect_ownKeys,
+	String,
 	drain,
 	Array_includes,
 	Object_keys,
@@ -24,8 +28,19 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 	let wrappedTop: Window | null = null;
 	if (iswindow) {
 		const win = self as Self;
+		const isManagedWindow = (candidate: Window): boolean => {
+			try {
+				return !!(
+					getClient(candidate) ??
+					client.box.globals.get(candidate as Self) ??
+					(candidate as any)[SCRAMJETCLIENT]
+				);
+			} catch {
+				return false;
+			}
+		};
 		try {
-			if (SCRAMJETCLIENT in self.parent) {
+			if (isManagedWindow(self.parent)) {
 				// ... then we're in a subframe, and the parent frame is also in a proxy context, so we should return its proxy
 				wrappedParent = self.parent;
 			} else {
@@ -44,7 +59,7 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 
 			try {
 				// ... then `test` represents a window outside of the proxy context, and therefore `current` is the topmost window in the proxy context
-				if (!(SCRAMJETCLIENT in test)) break;
+				if (!isManagedWindow(test)) break;
 			} catch {
 				// accessing test can throw if it's cross-origin, in which case we should also break
 				break;
@@ -62,9 +77,9 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 		}
 		if (iswindow) {
 			if (identifier === self.parent) {
-				return wrappedParent;
+				return wrapWindowFor(client, wrappedParent);
 			} else if (identifier === self.top) {
-				return wrappedTop;
+				return wrapWindowFor(client, wrappedTop);
 			}
 		}
 		return identifier;
@@ -116,8 +131,23 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		enumerable: false,
 	});
 
+	let adoptNullPrototypeFn: ((target: unknown) => void) | null = null;
 	Object_defineProperty(self, client.config.globals.wrapfn, {
-		value: client.wrapfn,
+		value: function (identifier: any, adopt?: number) {
+			if (adopt === 1) {
+				if (
+					typeof identifier === "object" &&
+					identifier !== null &&
+					Object_getPrototypeOf(identifier) === null
+				) {
+					adoptNullPrototypeFn?.(identifier);
+				}
+
+				return identifier;
+			}
+
+			return client.wrapfn(identifier);
+		},
 		writable: false,
 		configurable: false,
 		enumerable: false,
@@ -307,7 +337,9 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	// enumerable, and the listings below leave them out, so the page sees the
 	// object as it made it.
 	//
-	// An object literal with `__proto__: null` is not reached from here
+	// Object literals with `__proto__: null` (or a runtime expression that
+	// evaluates to `null`) are wrapped by the rewriter as `$scramjet$wrap(o, 1)`,
+	// which calls `adoptNullPrototype` here when the resulting prototype is null.
 	const wrappedNames = ["location", "parent", "top", "eval"];
 	const adoptNullPrototype = (target: unknown) => {
 		if (
@@ -333,6 +365,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			// not extensible, or a proxy that refuses: left as it was
 		}
 	};
+	adoptNullPrototypeFn = adoptNullPrototype;
 	client.Proxy("Object.create", {
 		apply(ctx) {
 			if (ctx.args[0] !== null) return;
@@ -353,6 +386,46 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			return ctx.return(result);
 		},
 	});
+	client.Trap("Object.prototype.__proto__", {
+		set(ctx, value) {
+			ctx.set(value);
+			if (value === null) adoptNullPrototype(ctx.this);
+		},
+	});
+	client.Proxy("RegExp.prototype.exec", {
+		apply(ctx) {
+			const result = ctx.call();
+			if (result !== null && typeof result === "object") {
+				const groupsDesc = Object_getOwnPropertyDescriptor(result, "groups");
+				const groups = groupsDesc?.value;
+				if (
+					typeof groups === "object" &&
+					groups !== null &&
+					Object_getPrototypeOf(groups) === null
+				) {
+					adoptNullPrototype(groups);
+				}
+			}
+
+			return ctx.return(result);
+		},
+	});
+	if (typeof (self.Object as any).groupBy === "function") {
+		client.Proxy("Object.groupBy", {
+			apply(ctx) {
+				const result = ctx.call();
+				if (
+					typeof result === "object" &&
+					result !== null &&
+					Object_getPrototypeOf(result) === null
+				) {
+					adoptNullPrototype(result);
+				}
+
+				return ctx.return(result);
+			},
+		});
+	}
 	const filtered = {
 		apply(ctx) {
 			if (!carriesShimKeys(ctx.args[0])) return;
@@ -384,6 +457,134 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			return ctx.return(descs);
 		},
 	});
+
+	// Fast-path wrappers for the hottest property-inspection builtins: bypass
+	// `client.Proxy` slot/ctx allocation when the receiver does not carry shim
+	// keys, and run ECMAScript ToPropertyKey once so key objects with custom
+	// `toString`/`Symbol.toPrimitive` cannot sneak a shim key past `isShimKey`.
+	const toPropertyKey = (raw: unknown): string | symbol => {
+		if (typeof raw === "string" || typeof raw === "symbol") return raw;
+		if (typeof raw !== "object" || raw === null) return String(raw);
+
+		return Reflect_ownKeys({ [raw as any]: 0 })[0];
+	};
+
+	const installFastShimGuard = (
+		owner: object,
+		prop: string,
+		apply: (
+			target: (...args: any[]) => any,
+			thisArg: unknown,
+			args: unknown[],
+		) => unknown,
+	) => {
+		const desc = Object_getOwnPropertyDescriptor(owner, prop);
+		if (!desc || typeof desc.value !== "function" || !desc.configurable) return;
+		const nativeFn = desc.value;
+		const wrapped = new Proxy(nativeFn, { apply });
+		client.box.unproxy.set(wrapped, nativeFn);
+		Object_defineProperty(owner, prop, {
+			value: wrapped,
+			writable: desc.writable,
+			enumerable: desc.enumerable,
+			configurable: desc.configurable,
+		});
+	};
+
+	const descriptorGuard = (
+		target: (...args: any[]) => any,
+		thisArg: unknown,
+		args: unknown[],
+	) => {
+		const obj = args[0];
+		if (
+			obj === self ||
+			obj === objectPrototype ||
+			(typeof obj === "object" && obj !== null && nullPrototyped.has(obj))
+		) {
+			const raw = args[1];
+			const key = toPropertyKey(raw);
+			if (isShimKey(key)) return undefined;
+			if (key !== raw) return Reflect_apply(target, thisArg, [obj, key]);
+		}
+
+		return Reflect_apply(target, thisArg, args);
+	};
+
+	installFastShimGuard(
+		self.Object,
+		"getOwnPropertyDescriptor",
+		descriptorGuard,
+	);
+	installFastShimGuard(
+		self.Reflect,
+		"getOwnPropertyDescriptor",
+		descriptorGuard,
+	);
+	installFastShimGuard(self.Object, "hasOwn", (target, thisArg, args) => {
+		const obj = args[0];
+		if (
+			obj === self ||
+			obj === objectPrototype ||
+			(typeof obj === "object" && obj !== null && nullPrototyped.has(obj))
+		) {
+			const raw = args[1];
+			const key = toPropertyKey(raw);
+			if (isShimKey(key)) return false;
+			if (key !== raw) return Reflect_apply(target, thisArg, [obj, key]);
+		}
+
+		return Reflect_apply(target, thisArg, args);
+	});
+	installFastShimGuard(
+		objectPrototype,
+		"hasOwnProperty",
+		(target, thisArg, args) => {
+			if (
+				thisArg === self ||
+				thisArg === objectPrototype ||
+				(typeof thisArg === "object" &&
+					thisArg !== null &&
+					nullPrototyped.has(thisArg))
+			) {
+				const raw = args[0];
+				const key = toPropertyKey(raw);
+				if (isShimKey(key)) return false;
+				if (key !== raw) return Reflect_apply(target, thisArg, [key]);
+			}
+
+			return Reflect_apply(target, thisArg, args);
+		},
+	);
+
+	const lookupAccessorGuard = (
+		target: (...args: any[]) => any,
+		thisArg: unknown,
+		args: unknown[],
+	) => {
+		if (thisArg !== null && thisArg !== undefined) {
+			const raw = args[0];
+			if (typeof raw === "string") {
+				if (isShimKey(raw)) return undefined;
+			} else {
+				const key = toPropertyKey(raw);
+				if (isShimKey(key)) return undefined;
+				if (key !== raw) return Reflect_apply(target, thisArg, [key]);
+			}
+		}
+
+		return Reflect_apply(target, thisArg, args);
+	};
+	installFastShimGuard(
+		objectPrototype,
+		"__lookupGetter__",
+		lookupAccessorGuard,
+	);
+	installFastShimGuard(
+		objectPrototype,
+		"__lookupSetter__",
+		lookupAccessorGuard,
+	);
 
 	// the bundles' own globals, `$scramjet` and `$scramjetController`, are
 	// ordinary assignments, so enumerable: `Object.keys(window)` and for-in

@@ -123,7 +123,8 @@ export default function (client: ScramjetClient, self: Self) {
 						// `checkReceiver` from `Intercept`, so the brand check is a side
 						// effect free native getter on the page's own receiver. `super` is
 						// no use on a GlobalScope static - see `GlobalScope` in client.ts
-						const native = new client.native.window(this);
+						const realTarget = client.box.crossOriginWindows.get(this) ?? this;
+						const native = new client.native.window(realTarget);
 						void native.closed;
 
 						// too few arguments: the native throws the arity error itself
@@ -188,8 +189,11 @@ export default function (client: ScramjetClient, self: Self) {
 				},
 			);
 
-			// a bound `postMessage` carries its binder's incumbent
-			client.box.incumbentSinks.add(Reflect_get(self, "postMessage"));
+			// a bound `postMessage` carries its binder's incumbent; also saved on
+			// the client for cross-origin WindowProxy dispatch without extra frames
+			const installedPostMessage = Reflect_get(self, "postMessage");
+			client.postMessageFn = installedPostMessage;
+			client.box.incumbentSinks.add(installedPostMessage);
 		}
 
 		/**
@@ -210,8 +214,18 @@ export default function (client: ScramjetClient, self: Self) {
 		const gate = (event: MessageEvent) => {
 			if (!event.isTrusted) return;
 
-			const data = new client.native.MessageEvent(event).data;
+			const nEvent = new client.native.MessageEvent(event);
+			if (nEvent.origin !== client.context.prefix.origin) return;
+			const src = nEvent.source;
+			const data = nEvent.data;
 			if (!isWindowEnvelope(data)) return;
+			if (
+				!src ||
+				(!client.box.globals.has(src as unknown as Self) &&
+					client.box.senderOf(data[messageFields.source]) === undefined)
+			) {
+				return;
+			}
 
 			const target = data[messageFields.target];
 			if (target === null || target === client.originKey) return;
@@ -226,7 +240,7 @@ export default function (client: ScramjetClient, self: Self) {
 			ctx.args[0] = {
 				[messageFields.type]: "window",
 				// TODO: need to actually look up the broadcastchannel itself in box i think
-				[messageFields.origin]: client.url.origin,
+				[messageFields.origin]: serializeOriginKey(client.originKey),
 				[messageFields.data]: ctx.args[0],
 			};
 		},

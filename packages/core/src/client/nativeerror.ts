@@ -31,13 +31,27 @@
 import {
 	Error,
 	String_endsWith,
+	String_indexOf,
+	String_slice,
 	String_split,
+	String_startsWith,
 	String_trim,
+	_URL,
 } from "@/shared/snapshot";
 import type { AnyFunction } from "@/types";
 
 /** `at name (https://host/path.js:1:2)`, or the same without the name. */
 const FRAME_URL = /\(?((?:https?|blob|data|file):[^\s)]+):\d+:\d+\)?$/;
+
+function stripQueryAndHash(value: string): string {
+	let end = value.length;
+	const q = String_indexOf(value, "?");
+	if (q !== -1 && q < end) end = q;
+	const h = String_indexOf(value, "#");
+	if (h !== -1 && h < end) end = h;
+
+	return end === value.length ? value : String_slice(value, 0, end);
+}
 
 /**
  * Scramjet's own script URL, taken from a stack frame that is ours by
@@ -67,6 +81,101 @@ export const SCRAMJET_SCRIPT_URL: string | null = (() => {
 	return null;
 })();
 
+const SCRAMJET_SCRIPT_URL_BASE: string | null = SCRAMJET_SCRIPT_URL
+	? stripQueryAndHash(SCRAMJET_SCRIPT_URL)
+	: null;
+
+/**
+ * Whether a proxy-space resource or stack-frame URL belongs to scramjet's own
+ * assets - the client bundle itself, or a file named in `maskedfiles`.
+ *
+ * Matching on the raw proxy-space URL with `prefix` keeps proxied site
+ * resources under `prefix` from ever matching an embedder filename such as
+ * `inject.js`, while still catching `virtualWasmPath` served directly at
+ * `prefix.pathname + name` and cache-busted assets with `?v=...` queries.
+ */
+export function isOwnAsset(
+	url: string,
+	maskedfiles: string[] | undefined,
+	prefix?: URL,
+): boolean {
+	if (!url) return false;
+	const strippedUrl = stripQueryAndHash(url);
+	if (
+		SCRAMJET_SCRIPT_URL !== null &&
+		(url === SCRAMJET_SCRIPT_URL || strippedUrl === SCRAMJET_SCRIPT_URL_BASE)
+	) {
+		return true;
+	}
+	if (!maskedfiles || maskedfiles.length === 0) return false;
+
+	if (!prefix) {
+		for (let i = 0; i < maskedfiles.length; i++) {
+			const entry = stripQueryAndHash(maskedfiles[i]);
+			if (entry && String_endsWith(strippedUrl, entry)) return true;
+		}
+		return false;
+	}
+
+	let parsed: URL;
+	try {
+		parsed = new _URL(strippedUrl);
+	} catch {
+		return false;
+	}
+	if (parsed.origin !== prefix.origin) return false;
+
+	const pathname = parsed.pathname;
+	const prefixPath = prefix.pathname;
+	const underPrefix = String_startsWith(pathname, prefixPath);
+
+	for (let i = 0; i < maskedfiles.length; i++) {
+		const rawEntry = maskedfiles[i];
+		if (!rawEntry) continue;
+		const entry = stripQueryAndHash(rawEntry);
+		if (!entry) continue;
+
+		if (underPrefix) {
+			// Inside the proxy prefix, only a bare virtual filename (e.g.
+			// virtualWasmPath) mounted directly at `prefix.pathname + name`
+			// belongs to scramjet; everything else is a proxied site URL.
+			if (
+				String_indexOf(entry, "/") === -1 &&
+				pathname === prefixPath + entry
+			) {
+				return true;
+			}
+			continue;
+		}
+
+		if (String_startsWith(entry, "/")) {
+			if (pathname === entry) return true;
+		} else if (String_indexOf(entry, "://") !== -1) {
+			try {
+				const parsedEntry = new _URL(entry);
+				if (
+					parsedEntry.origin === parsed.origin &&
+					parsedEntry.pathname === pathname
+				) {
+					return true;
+				}
+			} catch {
+				// Ignore malformed absolute entries
+			}
+		} else if (String_indexOf(entry, "/") === -1) {
+			if (pathname === "/" + entry || String_endsWith(pathname, "/" + entry)) {
+				return true;
+			}
+		} else {
+			if (pathname === "/" + entry || String_endsWith(pathname, "/" + entry)) {
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 /**
  * Whether a stack frame's file is scramjet's own - the client bundle, or a
  * file the embedder compiled it into and named in `maskedfiles`.
@@ -77,16 +186,10 @@ export const SCRAMJET_SCRIPT_URL: string | null = (() => {
  */
 export function isOwnScript(
 	url: string,
-	maskedfiles: string[] | undefined
+	maskedfiles: string[] | undefined,
+	prefix?: URL,
 ): boolean {
-	if (url === SCRAMJET_SCRIPT_URL) return true;
-	if (!maskedfiles) return false;
-
-	for (let i = 0; i < maskedfiles.length; i++) {
-		if (String_endsWith(url, maskedfiles[i])) return true;
-	}
-
-	return false;
+	return isOwnAsset(url, maskedfiles, prefix);
 }
 
 /**
@@ -134,7 +237,7 @@ export class NativeErrors {
 	private readonly RangeError: typeof RangeError;
 	private readonly captureStackTrace?: (
 		target: object,
-		caller?: AnyFunction
+		caller?: AnyFunction,
 	) => void;
 
 	/**
@@ -180,21 +283,21 @@ export class NativeErrors {
 	domException(name: string, init: NativeErrorInit): DOMException {
 		return this.stamp(
 			new this.DOMException(this.message(init, init.detail), name),
-			init.caller ?? this.domException
+			init.caller ?? this.domException,
 		);
 	}
 
 	typeError(init: NativeErrorInit): TypeError {
 		return this.stamp(
 			new this.TypeError(this.message(init, init.detail)),
-			init.caller ?? this.typeError
+			init.caller ?? this.typeError,
 		);
 	}
 
 	rangeError(init: NativeErrorInit): RangeError {
 		return this.stamp(
 			new this.RangeError(this.message(init, init.detail)),
-			init.caller ?? this.rangeError
+			init.caller ?? this.rangeError,
 		);
 	}
 
@@ -202,7 +305,7 @@ export class NativeErrors {
 	illegalInvocation(caller?: AnyFunction): TypeError {
 		return this.stamp(
 			new this.TypeError("Illegal invocation"),
-			caller ?? this.illegalInvocation
+			caller ?? this.illegalInvocation,
 		);
 	}
 

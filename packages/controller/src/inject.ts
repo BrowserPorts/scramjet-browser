@@ -27,6 +27,9 @@ const sw = navigator.serviceWorker?.controller;
 
 const EventTarget_addEventListener = EventTarget.prototype.addEventListener;
 const EventTarget_dispatchEvent = EventTarget.prototype.dispatchEvent;
+const Window_opener =
+	Object.getOwnPropertyDescriptor(window, "opener")?.get ??
+	Object.getOwnPropertyDescriptor(Window.prototype, "opener")?.get;
 
 /**
  * The controller frame whose iframe holds the document at `win`, found by the iframes
@@ -214,8 +217,11 @@ function borrowClient(init: Init): boolean {
 			let next: Window | null = null;
 			if (ancestor.parent !== ancestor) {
 				next = ancestor.parent;
-			} else if (ancestor.opener && ancestor.opener !== ancestor) {
-				next = ancestor.opener as Window;
+			} else {
+				const opener = Window_opener
+					? (Window_opener.call(ancestor) as Window | null)
+					: (ancestor.opener as Window | null);
+				if (opener && opener !== ancestor) next = opener;
 			}
 			if (!next) break;
 			ancestor = next;
@@ -266,7 +272,11 @@ class ExecutionContextWrapper {
 		this.transport = new RemoteTransport(channel.port1, {
 			cookies: this.cookies,
 		});
-		sw?.postMessage(
+		const controller =
+			sw ??
+			inherited?.global.navigator.serviceWorker?.controller ??
+			this.global.navigator.serviceWorker?.controller;
+		controller?.postMessage(
 			{
 				$sw$initRemoteTransport: {
 					port: channel.port2,

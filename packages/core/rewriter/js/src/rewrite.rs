@@ -19,6 +19,8 @@ pub(crate) enum RewriteType<'alloc: 'data, 'data> {
 	WrapFn {
 		enclose: bool,
 	},
+	/// `cfg.wrapfn({...},1)` - adopt null-prototype object literals
+	WrapNullProto,
 
 	// `new Foo()` -> `new (Foo)()`
 	WrapNew,
@@ -173,6 +175,10 @@ impl<'alloc: 'data, 'data> RewriteType<'alloc, 'data> {
 			Self::WrapFn { enclose } => smallvec![
 				change!(span!(start), WrapFnLeft { enclose }),
 				change!(span!(end), WrapFnRight { enclose }),
+			],
+			Self::WrapNullProto => smallvec![
+				change!(span!(start), WrapFnLeft { enclose: false }),
+				change!(span!(end), WrapNullProtoRight),
 			],
 			Self::RewriteProperty { ident } => smallvec![change!(span, RewriteProperty { ident }),],
 			Self::RebindProperty { ident, tempvar } => {

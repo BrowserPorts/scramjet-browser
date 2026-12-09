@@ -64,7 +64,12 @@ export default function (client: ScramjetClient, _self: Self) {
 			}
 
 			// strip stack frames including scramjet handlers from the trace
-			if (file && isOwnScript(file, client.config.maskedfiles)) continue;
+			if (
+				file &&
+				isOwnScript(file, client.config.maskedfiles, client.context.prefix)
+			) {
+				continue;
+			}
 
 			let frame = String(frames[i]);
 			if (shown) {
