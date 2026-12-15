@@ -26,7 +26,7 @@ const rawAttributeKey = process.env.ST_SCRAMJET_ATTRIBUTE_KEY;
 const destination = process.env.SCRAMJET_BUILD_OUTPUT;
 if (!rawNames || !destination)
 	throw new Error(
-		"Hardened Scramjet builds require their names and an output directory"
+		"Hardened Scramjet builds require their names and an output directory",
 	);
 const table: unknown = JSON.parse(rawNames);
 if (typeof table !== "object" || table === null || Array.isArray(table))
@@ -38,11 +38,11 @@ function physicalName(logical: IdentityName): string {
 	return physical;
 }
 const identityNames = Object.fromEntries(
-	IDENTITY_NAMES.map((logical) => [logical, physicalName(logical)])
+	IDENTITY_NAMES.map((logical) => [logical, physicalName(logical)]),
 );
 function readKey(
 	raw: string | undefined,
-	label: string
+	label: string,
 ): readonly number[] | undefined {
 	if (!raw) return undefined;
 	const key: unknown = JSON.parse(raw);
@@ -58,7 +58,11 @@ const attributeKey = readKey(rawAttributeKey, "attribute");
 const scriptKey = readKey(process.env.ST_SCRAMJET_SCRIPT_XOR_KEY, "script XOR");
 const runtimeName = physicalName("$scramjet");
 const controllerName = physicalName("$scramjetController");
-const names = new Set(["scramjet-iife", "scramjet-esmodule", "scramjet-controller"]);
+const names = new Set([
+	"scramjet-iife",
+	"scramjet-esmodule",
+	"scramjet-controller",
+]);
 
 export default (configs as RspackOptions[])
 	.filter((config) => names.has(config.name!))
@@ -68,7 +72,9 @@ export default (configs as RspackOptions[])
 		const namespace = controller ? controllerName : runtimeName;
 		const plugins = original
 			.plugins!.filter(
-				(plugin) => plugin?.constructor.name !== "TypeScriptDeclarationsPlugin"
+				(plugin) =>
+					plugin?.constructor.name !== "TsCheckerRspackPlugin" &&
+					plugin?.constructor.name !== "TscAliasRewritePlugin",
 			)
 			.map((plugin) => {
 				if (plugin?.constructor.name === "ExternalStubPlugin") {
@@ -86,7 +92,7 @@ export default (configs as RspackOptions[])
 				SCRAMJET_IDENTITY_NAMES: JSON.stringify(identityNames),
 				SCRAMJET_ATTRIBUTE_KEY: JSON.stringify(attributeKey) ?? "undefined",
 				SCRAMJET_SCRIPT_XOR_KEY: JSON.stringify(scriptKey) ?? "undefined",
-			})
+			}),
 		);
 		const library = original.output?.library;
 		const config: RspackOptions = {
@@ -113,7 +119,7 @@ export default (configs as RspackOptions[])
 					...(original.resolve?.alias as Record<string, string>),
 					"@mercuryworkshop/scramjet$": resolve(
 						destination,
-						"core/scramjet-external.mjs"
+						"core/scramjet-external.mjs",
 					),
 				},
 			};
