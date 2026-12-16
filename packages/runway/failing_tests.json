@@ -341,7 +341,6 @@
 		"longtail-api-typed-om-background-image-readback",
 		"longtail-api-typed-om-background-shorthand-readback",
 		"longtail-api-typed-om-custom-property-readback",
-		"platform-navigator-serviceworker",
 		"platform-objecturl-revoke",
 		"pmwrap-detached-loses-receiver",
 		"referrer-about-blank-iframe",

@@ -442,6 +442,11 @@ export class ScramjetClient {
 	 */
 	documentReferrer?: string;
 
+	/** Virtual crossOriginIsolated state for this realm (read across bundles by child frames). */
+	virtualCrossOriginIsolated = false;
+	/** Recomputes virtual crossOriginIsolated when syncDocumentInit replaces initHeaders. */
+	syncCrossOriginIsolated?: () => void;
+
 	/** Installed Window.postMessage interceptor, saved for cross-origin WindowProxy calls. */
 	postMessageFn: AnyFunction | null = null;
 
@@ -773,6 +778,7 @@ export class ScramjetClient {
 		if (init.cookies !== undefined) {
 			this.context.cookieJar.load(init.cookies);
 		}
+		this.syncCrossOriginIsolated?.();
 		this.realm?.documentReplaced();
 	}
 

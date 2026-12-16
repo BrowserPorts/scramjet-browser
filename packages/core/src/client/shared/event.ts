@@ -3,6 +3,14 @@ import { iswindow } from "@client/entry";
 import { Arguments, Returns } from "@client/webidl";
 import { ScramjetClient, type Trap } from "@client/index";
 import { wrapWindowFor } from "@client/crossorigin";
+import {
+	isServiceWorkerContainer,
+	virtualServiceWorkerBus,
+} from "@client/dom/serviceworker";
+import {
+	isNeuteredDeviceTarget,
+	virtualDeviceBus,
+} from "@client/shared/chrome";
 import { serializeOriginKey } from "@client/shared/postmessage";
 import {
 	readAddEventListenerOptions,
@@ -489,11 +497,33 @@ export default function (client: ScramjetClient, self: Self) {
 				"optional (AddEventListenerOptions or boolean)",
 			)
 			@Returns("undefined")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- isServiceWorkerContainer runs the native ServiceWorkerContainer brand check before diverting to the isolated bus
 			addEventListener(
 				type: string,
 				callback: EventListenerOrEventListenerObject | null,
 				options?: AddEventListenerOptions | boolean,
 			): void {
+				// Keep proxied pages off the real host ServiceWorkerContainer and neutered hardware
+				// interfaces so host SW messages and host-origin device events never reach page listeners.
+				if (iswindow && isServiceWorkerContainer(client, this)) {
+					const bus = virtualServiceWorkerBus(client, this);
+
+					return new client.native.EventTarget(bus).addEventListener(
+						type,
+						callback,
+						options,
+					);
+				}
+				if (isNeuteredDeviceTarget(client, this)) {
+					const bus = virtualDeviceBus(client, this);
+
+					return new client.native.EventTarget(bus).addEventListener(
+						type,
+						callback,
+						options,
+					);
+				}
+
 				if (!isListener(callback)) {
 					return super.addEventListener(type, callback, options);
 				}
@@ -519,11 +549,31 @@ export default function (client: ScramjetClient, self: Self) {
 				"optional (EventListenerOptions or boolean)",
 			)
 			@Returns("undefined")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- isServiceWorkerContainer runs the native ServiceWorkerContainer brand check before diverting to the isolated bus
 			removeEventListener(
 				type: string,
 				callback: EventListenerOrEventListenerObject | null,
 				options?: EventListenerOptions | boolean,
 			): void {
+				if (iswindow && isServiceWorkerContainer(client, this)) {
+					const bus = virtualServiceWorkerBus(client, this);
+
+					return new client.native.EventTarget(bus).removeEventListener(
+						type,
+						callback,
+						options,
+					);
+				}
+				if (isNeuteredDeviceTarget(client, this)) {
+					const bus = virtualDeviceBus(client, this);
+
+					return new client.native.EventTarget(bus).removeEventListener(
+						type,
+						callback,
+						options,
+					);
+				}
+
 				if (!isListener(callback)) {
 					return super.removeEventListener(type, callback, options);
 				}
@@ -676,6 +726,17 @@ export default function (client: ScramjetClient, self: Self) {
 		{
 			apply(ctx) {
 				// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
+				if (iswindow && isServiceWorkerContainer(client, ctx.this)) {
+					// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
+					ctx.this = virtualServiceWorkerBus(client, ctx.this);
+				} else if (
+					// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
+					isNeuteredDeviceTarget(client, ctx.this)
+				) {
+					// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
+					ctx.this = virtualDeviceBus(client, ctx.this as object);
+				}
+				// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
 				const real = client.box.standIns.get(ctx.args[0] as Event);
 				if (!real) return;
 
@@ -735,7 +796,7 @@ export default function (client: ScramjetClient, self: Self) {
 	// Trapping it here first (this module loads ahead of that one) took the
 	// member out from under it, and every `ws.onmessage = fn` then hit the
 	// native setter on a non-WebSocket and threw "Illegal invocation".
-	const synthetic = ["WebSocket"];
+	const synthetic = ["WebSocket", "ServiceWorkerContainer", "HID", "Bluetooth"];
 
 	const ontargets = (): object[] => {
 		const found: object[] = [self.self];

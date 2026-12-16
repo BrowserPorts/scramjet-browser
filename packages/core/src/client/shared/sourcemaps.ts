@@ -1,9 +1,14 @@
 import {
 	Object_defineProperty,
+	Object_hasOwn,
 	Number_isSafeInteger,
-	Error,
 	TextDecoder_decode,
 	Reflect_apply,
+	String_indexOf,
+	String_replace,
+	String_slice,
+	String_split,
+	String_substring,
 } from "@/shared/snapshot";
 import { base64ToBytes } from "@/shared/util";
 import { ProxyCtx, ScramjetClient } from "@client/index";
@@ -70,7 +75,7 @@ export function registerRewrites(
 		cursor += 1;
 
 		if (type == RewriteType.Insert) {
-			rewrites.push({ type, start, size });
+			rewrites[rewrites.length] = { type, start, size };
 		} else if (type == RewriteType.Replace) {
 			const end = start + size;
 
@@ -81,7 +86,7 @@ export function registerRewrites(
 				sourcemap.subarray(cursor, cursor + oldLen),
 			);
 
-			rewrites.push({ type, start, end, str: oldStr });
+			rewrites[rewrites.length] = { type, start, end, str: oldStr };
 			cursor += oldLen;
 		}
 	}
@@ -96,25 +101,23 @@ function extractTag(fn: string): [string, number, number] | null {
 	// it will look like this:
 	// function name()[possible whitespace]/*scramtag [index] [tag]*/[possible whitespace]{ ... }
 
-	const start = fn.indexOf(SCRAMTAG);
+	const start = String_indexOf(fn, SCRAMTAG);
 	// no scramtag, probably native function or stolen from scramjet
 	if (start === -1) return null;
 
-	const end = fn.indexOf("*/", start);
+	const end = String_indexOf(fn, "*/", start);
 	if (end === -1) {
-		dbg.error("unreachable", fn, start, end);
-		throw new Error("unreachable");
+		return null;
 	}
 
-	const tag = fn.substring(start + 2, end).split(" ");
+	const tag = String_split(String_substring(fn, start + 2, end), " ");
 
 	if (
 		tag.length !== 3 ||
 		tag[0] !== "scramtag" ||
 		!Number_isSafeInteger(+tag[1])
 	) {
-		dbg.error("invalid tag", fn, start, end, tag);
-		throw new Error("invalid tag");
+		return null;
 	}
 
 	return [tag[2], start, +tag[1]];
@@ -136,7 +139,9 @@ function doUnrewrite(
 
 	const fnStart = tagStart - tagOffset;
 	const fnEnd = fnStart + stringified.length;
-	const rewrites = client.box.sourcemaps[tag];
+	const rewrites = Object_hasOwn(client.box.sourcemaps, tag)
+		? client.box.sourcemaps[tag]
+		: undefined;
 
 	if (!rewrites) {
 		dbg.warn("failed to get rewrites for tag", tag);
@@ -163,7 +168,7 @@ function doUnrewrite(
 	// for every `toString` of a rewritten function
 	for (; i < end; i++) {
 		const rewrite = rewrites[i];
-		newString += stringified.slice(lastpos, rewrite.start - fnStart);
+		newString += String_slice(stringified, lastpos, rewrite.start - fnStart);
 
 		if (rewrite.type === RewriteType.Insert) {
 			lastpos = rewrite.start + rewrite.size - fnStart;
@@ -175,19 +180,20 @@ function doUnrewrite(
 		}
 	}
 
-	newString += stringified.slice(lastpos);
-	newString = newString.replace(`${SCRAMTAG}${tagStart} ${tag}*/`, "");
+	newString += String_slice(stringified, lastpos);
+	newString = String_replace(newString, `${SCRAMTAG}${tagStart} ${tag}*/`, "");
 
 	return ctx.return(newString);
 }
 
-// A realm never rewrites page script, so it has no rewrites to take back out of a
-// function's source. It still shows the native source for what the client replaced
-export const enabled = (client: ScramjetClient) =>
-	client.flagEnabled("sourcemaps") || client.flagEnabled("realmExecution");
+// Native proxy unwrapping in `Function.prototype.toString` must always run, even when
+// sourcemaps are disabled, or every intercepted native renders as `function () { [native code] }`.
+// Page-function unrewriting stays gated on `sourcemaps` (and off in realm mode, which never rewrites).
+export const enabled = () => true;
 
 export default function (client: ScramjetClient, self: Self) {
-	const unrewrites = !client.flagEnabled("realmExecution");
+	const unrewrites =
+		client.flagEnabled("sourcemaps") && !client.flagEnabled("realmExecution");
 	// a script rewritten outside the client pushes its own sourcemap
 	if (unrewrites) {
 		Object_defineProperty(self, client.config.globals.pushsourcemapfn, {

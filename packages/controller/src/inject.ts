@@ -23,7 +23,44 @@ import {
 	wasmNamespace,
 } from "@mercuryworkshop/scramjet";
 
-const sw = navigator.serviceWorker?.controller;
+const Navigator_serviceWorker = Object.getOwnPropertyDescriptor(
+	Navigator.prototype,
+	"serviceWorker",
+)?.get;
+const ServiceWorkerContainer_controller =
+	typeof ServiceWorkerContainer !== "undefined"
+		? Object.getOwnPropertyDescriptor(
+				ServiceWorkerContainer.prototype,
+				"controller",
+			)?.get
+		: undefined;
+
+function nativeServiceWorkerController(
+	win: typeof globalThis | undefined,
+): ServiceWorker | null | undefined {
+	if (!win) return undefined;
+	try {
+		const nav = win.navigator;
+		const container = Navigator_serviceWorker
+			? (Reflect.apply(Navigator_serviceWorker, nav, []) as
+					| ServiceWorkerContainer
+					| undefined)
+			: nav?.serviceWorker;
+		if (!container) return undefined;
+
+		return ServiceWorkerContainer_controller
+			? (Reflect.apply(
+					ServiceWorkerContainer_controller,
+					container,
+					[],
+				) as ServiceWorker | null)
+			: container.controller;
+	} catch {
+		return undefined;
+	}
+}
+
+const sw = nativeServiceWorkerController(globalThis);
 
 const EventTarget_addEventListener = EventTarget.prototype.addEventListener;
 const EventTarget_dispatchEvent = EventTarget.prototype.dispatchEvent;
@@ -274,8 +311,13 @@ class ExecutionContextWrapper {
 		});
 		const controller =
 			sw ??
-			inherited?.global.navigator.serviceWorker?.controller ??
-			this.global.navigator.serviceWorker?.controller;
+			nativeServiceWorkerController(inherited?.global) ??
+			nativeServiceWorkerController(this.global);
+		if (!controller) {
+			console.warn(
+				"[scramjet] no service worker controller available for remote transport",
+			);
+		}
 		controller?.postMessage(
 			{
 				$sw$initRemoteTransport: {
