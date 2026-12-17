@@ -9,7 +9,10 @@ import {
 import type { NullArray } from "@/shared/htmlparser/safe";
 import { Array_splice } from "@/shared/snapshot";
 import type { ScramjetMinimalClient } from "@/minimal/client";
-import type { MinimalPluginContext, ScramjetMinimalPlugin } from "@/plugins/types";
+import type {
+	MinimalPluginContext,
+	ScramjetMinimalPlugin,
+} from "@/plugins/types";
 import { frameOf } from "../state";
 import { rewriteModule } from "./modules";
 import { inlineStyleBlobs } from "./styles";
@@ -52,6 +55,21 @@ function walk(nodes: NullArray<ChildNode>, visit: (element: Element) => void) {
 	}
 }
 
+function ownBase(
+	client: ScramjetMinimalClient,
+	nodes: NullArray<ChildNode>,
+	fallback: string,
+): string {
+	let found: string | undefined;
+	walk(nodes, (element) => {
+		if (found !== undefined || element.name !== "base") return;
+		const href = element.attribs.href;
+		if (href !== undefined) found = href.trim();
+	});
+	if (!found) return fallback;
+	return client.resolve(found, fallback)?.href ?? fallback;
+}
+
 /**
  * Before the document is written, everything its markup names that the parser would load (scripts
  * of every kind, stylesheets, preloads and the first images) is fetched over the link in parallel
@@ -61,16 +79,25 @@ function walk(nodes: NullArray<ChildNode>, visit: (element: Element) => void) {
  * rewritten in place. Scripts are kept as files too, for workers that import them synchronously.
  * Elements the page adds later go through the element hooks of the embedder's plugins.
  */
-function install(client: ScramjetMinimalClient, _self: typeof globalThis, { tap }: MinimalPluginContext<ScramjetMinimalClient>) {
+function install(
+	client: ScramjetMinimalClient,
+	_self: typeof globalThis,
+	{ tap }: MinimalPluginContext<ScramjetMinimalClient>,
+) {
 	const state = frameOf(client)!;
 	tap.tap(client.hooks.document, async (_context, props) => {
 		const document = parseDocument(props.html);
-		const base = client.base;
+		const base = ownBase(client, document.children, client.resolutionBase);
 		const swaps: Swap[] = [];
 		const texts: Promise<unknown>[] = [];
 		const removed: Element[] = [];
 		let images = 0;
-		const fetch = (element: Element, attribute: string, kind: "script" | "style" | "other", module = false) => {
+		const fetch = (
+			element: Element,
+			attribute: string,
+			kind: "script" | "style" | "other",
+			module = false,
+		) => {
 			const raw = element.attribs[attribute];
 			if (raw === undefined) return;
 			const url = client.resolve(raw.trim(), base);
@@ -80,33 +107,40 @@ function install(client: ScramjetMinimalClient, _self: typeof globalThis, { tap 
 			swaps.push({ element, attribute, pending });
 			if (kind === "script" && !module)
 				texts.push(
-					pending.then(async (blob) => {
-						const file = await (await client.nativeFetch(blob)).blob();
-						state.files.set(url.href, file);
-					}, () => undefined)
+					pending.then(
+						async (blob) => {
+							const file = await (await client.nativeFetch(blob)).blob();
+							state.files.set(url.href, file);
+						},
+						() => undefined,
+					),
 				);
 		};
 		walk(document.children, (element) => {
 			const attribs = element.attribs;
-			const style = attribs.style !== undefined ? inlineStyleBlobs(client, attribs.style) : null;
+			const style =
+				attribs.style !== undefined
+					? inlineStyleBlobs(client, attribs.style, base)
+					: null;
 			if (style)
 				texts.push(
 					style.then((next) => {
 						attribs.style = next;
-					})
+					}),
 				);
 			switch (element.name) {
 				case "script": {
 					const type = (attribs.type ?? "").trim();
 					if (!JAVASCRIPT.test(type) || "nomodule" in attribs) return;
 					const module = type.toLowerCase() === "module";
-					if (attribs.src !== undefined) fetch(element, "src", "script", module);
+					if (attribs.src !== undefined)
+						fetch(element, "src", "script", module);
 					else if (module) {
 						const text = textOf(element);
 						texts.push(
 							rewriteModule(client, text, base).then((next) => {
 								if (next !== text) replaceText(element, next);
-							})
+							}),
 						);
 					}
 					return;
@@ -114,11 +148,20 @@ function install(client: ScramjetMinimalClient, _self: typeof globalThis, { tap 
 				case "link": {
 					const rel = (attribs.rel ?? "").toLowerCase().split(/\s+/);
 					// A frame shows no icon, so one would only be a load the policy refuses
-					if (rel.some((value) => DROPPED_LINKS.includes(value) || value.includes("icon"))) removed.push(element);
+					if (
+						rel.some(
+							(value) =>
+								DROPPED_LINKS.includes(value) || value.includes("icon"),
+						)
+					)
+						removed.push(element);
 					else if (rel.includes("stylesheet")) fetch(element, "href", "style");
-					else if (rel.includes("modulepreload")) fetch(element, "href", "script", true);
-					else if (rel.includes("preload") && attribs.as === "script") fetch(element, "href", "script");
-					else if (rel.includes("preload") && attribs.as === "style") fetch(element, "href", "style");
+					else if (rel.includes("modulepreload"))
+						fetch(element, "href", "script", true);
+					else if (rel.includes("preload") && attribs.as === "script")
+						fetch(element, "href", "script");
+					else if (rel.includes("preload") && attribs.as === "style")
+						fetch(element, "href", "style");
 					else if (rel.includes("preload")) removed.push(element);
 					return;
 				}
@@ -128,7 +171,7 @@ function install(client: ScramjetMinimalClient, _self: typeof globalThis, { tap 
 					texts.push(
 						client.css(text, new URL(base)).then((next) => {
 							replaceText(element, next);
-						})
+						}),
 					);
 					return;
 				}
@@ -137,7 +180,11 @@ function install(client: ScramjetMinimalClient, _self: typeof globalThis, { tap 
 				case "video": {
 					if (images >= MAX_IMAGES) return;
 					const attribute = element.name === "video" ? "poster" : "src";
-					if (element.name === "input" && (attribs.type ?? "").toLowerCase() !== "image") return;
+					if (
+						element.name === "input" &&
+						(attribs.type ?? "").toLowerCase() !== "image"
+					)
+						return;
 					if (attribs[attribute] === undefined) return;
 					images++;
 					fetch(element, attribute, "other");
@@ -163,7 +210,7 @@ function install(client: ScramjetMinimalClient, _self: typeof globalThis, { tap 
 					// The element keeps its URL and fails as it would have; the report says why
 					client.report(error, element.attribs[attribute] ?? "");
 				}
-			})
+			}),
 		);
 		await Promise.all(texts);
 		props.html = render(document);

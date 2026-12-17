@@ -11,7 +11,7 @@ import { frameOf } from "../state";
 function install(client: ScramjetMinimalClient) {
 	client.Proxy("Worklet.prototype.addModule", {
 		apply(ctx) {
-			const url = client.resolve(String(ctx.args[0]), client.base);
+			const url = client.resolve(String(ctx.args[0]), client.resolutionBase);
 			if (!url || client.route(url) !== "wisp") return;
 			const worklet = ctx.this;
 			const native = ctx.fn;
@@ -19,7 +19,10 @@ function install(client: ScramjetMinimalClient) {
 			ctx.return(
 				client
 					.blob(url, "script", true)
-					.then((blob) => Reflect_apply(native, worklet, [blob, options]) as Promise<void>)
+					.then(
+						(blob) =>
+							Reflect_apply(native, worklet, [blob, options]) as Promise<void>,
+					),
 			);
 		},
 	});

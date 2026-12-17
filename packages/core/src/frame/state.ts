@@ -48,10 +48,13 @@ const channels = new NativeWeakMap<
 export function frameOf(client: ScramjetMinimalClient): FrameState | null {
 	const existing = states.get(client);
 	if (existing) return existing;
-	const config = client.config.plugins?.[FRAME_PLUGIN] as FrameConfig | undefined;
+	const config = client.config.plugins?.[FRAME_PLUGIN] as
+		| FrameConfig
+		| undefined;
 	if (!config || typeof config.runtime !== "string") return null;
 	config.files ??= new NativeMap();
-	const document = typeof (client.global as { document?: unknown }).document !== "undefined";
+	const document =
+		typeof (client.global as { document?: unknown }).document !== "undefined";
 	const link = client.link;
 	let host: RpcHelper<FrameLocal, FrameChannel> | null = null;
 	// The channel reads its methods when a call arrives, so plugins add theirs to this object
@@ -62,7 +65,7 @@ export function frameOf(client: ScramjetMinimalClient): FrameState | null {
 		else {
 			host = link.channel<FrameLocal, FrameChannel>(
 				FRAME_CHANNEL,
-				methods as MethodsDefinition<FrameLocal>
+				methods as MethodsDefinition<FrameLocal>,
 			);
 			channels.set(link, [host, methods]);
 		}
@@ -82,7 +85,10 @@ export function frameOf(client: ScramjetMinimalClient): FrameState | null {
 }
 
 /** The URL a frame client's document or worker stands for, decoded from the codec's space */
-export function identityUrl(client: ScramjetMinimalClient, url = client.base): URL {
+export function identityUrl(
+	client: ScramjetMinimalClient,
+	url = client.documentUrl,
+): URL {
 	const decoded = client.codec.decode(url);
 	return new NativeURL(decoded ?? url);
 }

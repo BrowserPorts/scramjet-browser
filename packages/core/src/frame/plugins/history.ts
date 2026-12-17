@@ -1,6 +1,9 @@
 import type { ScramjetMinimalClient } from "@/minimal/client";
 import { NativeURL } from "@/minimal/natives";
-import type { MinimalPluginContext, ScramjetMinimalPlugin } from "@/plugins/types";
+import type {
+	MinimalPluginContext,
+	ScramjetMinimalPlugin,
+} from "@/plugins/types";
 import { Reflect_apply } from "@/shared/snapshot";
 import { frameOf, identityUrl } from "../state";
 
@@ -16,36 +19,50 @@ type Entry = { url: string; state: unknown };
 function install(
 	client: ScramjetMinimalClient,
 	self: typeof globalThis,
-	{ tap }: MinimalPluginContext<ScramjetMinimalClient>
+	{ tap }: MinimalPluginContext<ScramjetMinimalClient>,
 ) {
 	const state = frameOf(client)!;
 	const page = self as Window & typeof globalThis;
-	const querySelector = page.Document.prototype.querySelector;
+	const querySelectorAll = page.Document.prototype.querySelectorAll;
+	const getAttribute = page.Element.prototype.getAttribute;
 	const setAttribute = page.Element.prototype.setAttribute;
-	const entries: Entry[] = [{ url: client.base, state: null }];
+	const entries: Entry[] = [{ url: client.documentUrl, state: null }];
 	let index = 0;
 
 	/** Moves the document to another URL in place, as pushState and traversal do */
 	const move = (url: string) => {
 		client.config.base = url;
-		const base = Reflect_apply(querySelector, page.document, ["base[href]"]) as Element | null;
-		if (base) Reflect_apply(setAttribute, base, ["href", url]);
+		const bases = Reflect_apply(querySelectorAll, page.document, [
+			"base[href]",
+		]) as NodeListOf<Element>;
+		const first = bases[0];
+		if (!first) return;
+		// withBase prepends a synthetic <base> ahead of the page's own, so bases[1] carries the
+		// page's raw <base href> when it has one
+		const own = bases[1];
+		const raw = own
+			? (Reflect_apply(getAttribute, own, ["href"]) as string | null)
+			: null;
+		const href = raw?.trim()
+			? (client.resolve(raw.trim(), url)?.href ?? url)
+			: url;
+		Reflect_apply(setAttribute, first, ["href", href]);
 	};
 	const decoded = (url: string) => identityUrl(client, url).href;
 
 	const write = (args: unknown[], replace: boolean, method: string) => {
 		const data = structuredClone(args[0]);
-		let url = client.base;
+		let url = client.documentUrl;
 		const raw = args[2];
 		if (raw !== undefined && raw !== null) {
-			const resolved = client.resolve(String(raw), client.base);
+			const resolved = client.resolve(String(raw), client.resolutionBase);
 			if (
 				!resolved ||
 				identityUrl(client, resolved.href).origin !== identityUrl(client).origin
 			)
 				throw new DOMException(
 					`Failed to execute '${method}' on 'History': A history state object with URL '${String(raw)}' cannot be created in a document with origin '${identityUrl(client).origin}'`,
-					"SecurityError"
+					"SecurityError",
 				);
 			url = resolved.href;
 		}
@@ -79,7 +96,9 @@ function install(
 		const target = index + delta;
 		if (target < 0 || target >= entries.length) {
 			const beyond = target < 0 ? target : target - (entries.length - 1);
-			void state.host?.call("traverse", { delta: beyond }).catch(() => undefined);
+			void state.host
+				?.call("traverse", { delta: beyond })
+				.catch(() => undefined);
 			return;
 		}
 		// Traversal is asynchronous, as the browser's is
@@ -97,7 +116,7 @@ function install(
 					new HashChangeEvent("hashchange", {
 						oldURL: decoded(previous.url),
 						newURL: decoded(next.url),
-					})
+					}),
 				);
 		});
 	};
@@ -138,7 +157,9 @@ function install(
 		client.config.base = url.href;
 	};
 	page.addEventListener("hashchange", fragment, true);
-	tap.tap(client.hooks.written, () => page.addEventListener("hashchange", fragment, true));
+	tap.tap(client.hooks.written, () =>
+		page.addEventListener("hashchange", fragment, true),
+	);
 	for (const name of ["oldURL", "newURL"] as const)
 		client.Trap(`HashChangeEvent.prototype.${name}`, {
 			get(ctx) {

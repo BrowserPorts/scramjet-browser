@@ -1,6 +1,9 @@
 import type { ScramjetMinimalClient } from "@/minimal/client";
 import { NativeURL } from "@/minimal/natives";
-import type { MinimalPluginContext, ScramjetMinimalPlugin } from "@/plugins/types";
+import type {
+	MinimalPluginContext,
+	ScramjetMinimalPlugin,
+} from "@/plugins/types";
 import { Reflect_apply } from "@/shared/snapshot";
 import { frameOf } from "../state";
 import type { FrameNavigation } from "../types";
@@ -15,7 +18,7 @@ import type { FrameNavigation } from "../types";
 function install(
 	client: ScramjetMinimalClient,
 	self: typeof globalThis,
-	{ tap }: MinimalPluginContext<ScramjetMinimalClient>
+	{ tap }: MinimalPluginContext<ScramjetMinimalClient>,
 ) {
 	const state = frameOf(client)!;
 	const page = self as Window & typeof globalThis;
@@ -26,19 +29,23 @@ function install(
 
 	const navigate = (navigation: FrameNavigation) => {
 		if (!state.host) return false;
-		void state.host.call("navigate", navigation).catch((error) => client.report(error, navigation.url));
+		void state.host
+			.call("navigate", navigation)
+			.catch((error) => client.report(error, navigation.url));
 		return true;
 	};
 
 	/** Whether a target names this frame rather than a new window */
 	const self_ = (target: string | null) => {
 		const name = (target ?? "").trim().toLowerCase();
-		return name === "" || name === "_self" || name === "_parent" || name === "_top";
+		return (
+			name === "" || name === "_self" || name === "_parent" || name === "_top"
+		);
 	};
 
 	/** Whether a URL only moves to a fragment of the current document, which works in place */
 	const fragmentOnly = (url: URL) => {
-		const here = new NativeURL(client.base);
+		const here = new NativeURL(client.documentUrl);
 		here.hash = "";
 		const there = new NativeURL(url.href);
 		there.hash = "";
@@ -49,27 +56,48 @@ function install(
 		if (event.defaultPrevented || event.button !== 0) return;
 		const origin = event.composedPath()[0];
 		if (!origin || (origin as Node).nodeType !== 1) return;
-		const anchor = Reflect_apply(closest, origin, ["a[href],area[href]"]) as Element | null;
-		if (!anchor || attribute(anchor, "download") !== null || !self_(attribute(anchor, "target"))) return;
+		const anchor = Reflect_apply(closest, origin, [
+			"a[href],area[href]",
+		]) as Element | null;
+		if (
+			!anchor ||
+			attribute(anchor, "download") !== null ||
+			!self_(attribute(anchor, "target"))
+		)
+			return;
 		const raw = attribute(anchor, "href") ?? "";
 		if (/^\s*javascript:/i.test(raw)) return;
-		const url = client.resolve(raw, client.base);
-		if (!url || !["http:", "https:"].includes(url.protocol) || fragmentOnly(url)) return;
+		const url = client.resolve(raw, client.resolutionBase);
+		if (
+			!url ||
+			!["http:", "https:"].includes(url.protocol) ||
+			fragmentOnly(url)
+		)
+			return;
 		if (navigate({ url: url.href })) event.preventDefault();
 	};
 
 	/** The navigation a form submission makes, as the browser builds it */
-	const submission = (form: HTMLFormElement, submitter: HTMLElement | null): FrameNavigation | null => {
+	const submission = (
+		form: HTMLFormElement,
+		submitter: HTMLElement | null,
+	): FrameNavigation | null => {
 		const read = (name: string) =>
-			(submitter && attribute(submitter, `form${name}`)) ?? attribute(form, name);
+			(submitter && attribute(submitter, `form${name}`)) ??
+			attribute(form, name);
 		if (!self_(read("target"))) return null;
-		const url = client.resolve(read("action") || client.base, client.base);
+		const url = client.resolve(
+			read("action") || client.documentUrl,
+			client.resolutionBase,
+		);
 		if (!url || !["http:", "https:"].includes(url.protocol)) return null;
 		const method = (read("method") ?? "get").toLowerCase();
 		if (method === "dialog") return null;
 		const data = new FormData(form, submitter ?? undefined);
 		const entries: [string, string][] = [];
-		data.forEach((value, name) => entries.push([name, typeof value === "string" ? value : value.name]));
+		data.forEach((value, name) =>
+			entries.push([name, typeof value === "string" ? value : value.name]),
+		);
 		if (method !== "post") {
 			url.search = new URLSearchParams(entries).toString();
 			return { url: url.href };
@@ -80,7 +108,9 @@ function install(
 			return {
 				url: url.href,
 				method: "POST",
-				headers: [["content-type", request.headers.get("content-type") ?? type]],
+				headers: [
+					["content-type", request.headers.get("content-type") ?? type],
+				],
 				body: null,
 				pending: request.arrayBuffer(),
 			} as FrameNavigation & { pending: Promise<ArrayBuffer> };
@@ -92,12 +122,21 @@ function install(
 		return {
 			url: url.href,
 			method: "POST",
-			headers: [["content-type", type === "text/plain" ? "text/plain" : "application/x-www-form-urlencoded"]],
+			headers: [
+				[
+					"content-type",
+					type === "text/plain"
+						? "text/plain"
+						: "application/x-www-form-urlencoded",
+				],
+			],
 			body: new TextEncoder().encode(text).buffer as ArrayBuffer,
 		};
 	};
 
-	const send = (navigation: FrameNavigation & { pending?: Promise<ArrayBuffer> }) => {
+	const send = (
+		navigation: FrameNavigation & { pending?: Promise<ArrayBuffer> },
+	) => {
 		const { pending, ...rest } = navigation;
 		if (!pending) return navigate(rest);
 		if (!state.host) return false;

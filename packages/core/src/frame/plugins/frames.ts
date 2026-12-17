@@ -1,7 +1,10 @@
 import type { ScramjetMinimalClient } from "@/minimal/client";
 import { acceptLinks } from "@/minimal/link";
 import { NativeMap, NativeWeakMap } from "@/minimal/natives";
-import type { MinimalPluginContext, ScramjetMinimalPlugin } from "@/plugins/types";
+import type {
+	MinimalPluginContext,
+	ScramjetMinimalPlugin,
+} from "@/plugins/types";
 import { Reflect_apply } from "@/shared/snapshot";
 import { frameOf } from "../state";
 import { frameStub } from "../stub";
@@ -37,7 +40,7 @@ type Child = { id: number; navigation: FrameNavigation; html?: string };
 function install(
 	client: ScramjetMinimalClient,
 	self: typeof globalThis,
-	{ tap }: MinimalPluginContext<ScramjetMinimalClient>
+	{ tap }: MinimalPluginContext<ScramjetMinimalClient>,
 ) {
 	const state = frameOf(client)!;
 	const page = self as Window & typeof globalThis;
@@ -50,12 +53,20 @@ function install(
 		Reflect_apply(nativeGet, element, [name]) as string | null;
 	const stub = frameStub({ key: state.key });
 	/** What each frame element was asked to show */
-	const children = new NativeWeakMap<Element, Child & { src?: string; srcdoc?: string }>();
+	const children = new NativeWeakMap<
+		Element,
+		Child & { src?: string; srcdoc?: string }
+	>();
 	const byId = new NativeMap<number, Element>();
 	let next = 1;
-	const isFrame = (element: Element) => element.localName === "iframe" || element.localName === "frame";
+	const isFrame = (element: Element) =>
+		element.localName === "iframe" || element.localName === "frame";
 
-	const show = (element: Element, child: Omit<Child, "id">, read: { src?: string; srcdoc?: string }) => {
+	const show = (
+		element: Element,
+		child: Omit<Child, "id">,
+		read: { src?: string; srcdoc?: string },
+	) => {
 		const previous = children.get(element);
 		const id = previous?.id ?? next++;
 		children.set(element, { id, ...child, ...read });
@@ -65,31 +76,50 @@ function install(
 		set(element, "srcdoc", stub);
 	};
 	const fromSrc = (element: Element, value: string) => {
-		const url = client.resolve(value, client.base);
+		const url = client.resolve(value, client.resolutionBase);
 		// about:blank, javascript: and the like stay native, in a child as opaque as this frame
-		if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return false;
-		show(element, { navigation: { url: url.href } }, { src: value, srcdoc: children.get(element)?.srcdoc });
+		if (!url || (url.protocol !== "http:" && url.protocol !== "https:"))
+			return false;
+		show(
+			element,
+			{ navigation: { url: url.href } },
+			{ src: value, srcdoc: children.get(element)?.srcdoc },
+		);
 		return true;
 	};
 	const fromSrcdoc = (element: Element, value: string) => {
-		show(element, { navigation: { url: client.base }, html: value }, { src: children.get(element)?.src, srcdoc: value });
+		show(
+			element,
+			{ navigation: { url: client.documentUrl }, html: value },
+			{ src: children.get(element)?.src, srcdoc: value },
+		);
 	};
 	/** A frame the parser or markup made, with attributes that were set natively */
 	const check = (element: Element) => {
 		if (!isFrame(element)) return;
 		const srcdoc = get(element, "srcdoc");
-		if (srcdoc !== null && srcdoc !== stub && children.get(element)?.srcdoc === undefined) {
+		if (
+			srcdoc !== null &&
+			srcdoc !== stub &&
+			children.get(element)?.srcdoc === undefined
+		) {
 			fromSrcdoc(element, srcdoc);
 			return;
 		}
 		const src = get(element, "src");
-		if (src !== null && srcdoc === null && children.get(element)?.src !== src) fromSrc(element, src);
+		if (src !== null && srcdoc === null && children.get(element)?.src !== src)
+			fromSrc(element, src);
 	};
 	const scan = (node: unknown) => {
-		if (!node || typeof node !== "object" || (node as Node).nodeType !== 1) return;
+		if (!node || typeof node !== "object" || (node as Node).nodeType !== 1)
+			return;
 		const element = node as Element;
 		check(element);
-		for (const child of Array.from(Reflect_apply(querySelectorAll, element, ["iframe,frame"]) as NodeListOf<Element>))
+		for (const child of Array.from(
+			Reflect_apply(querySelectorAll, element, [
+				"iframe,frame",
+			]) as NodeListOf<Element>,
+		))
 			check(child);
 	};
 
@@ -98,7 +128,9 @@ function install(
 			get(ctx) {
 				const child = children.get(ctx.this);
 				if (child?.src === undefined) return ctx.get();
-				return client.resolve(child.src, client.base)?.href ?? child.src;
+				return (
+					client.resolve(child.src, client.resolutionBase)?.href ?? child.src
+				);
 			},
 			set(ctx, value) {
 				if (!fromSrc(ctx.this, String(value))) ctx.set(value);
@@ -120,7 +152,11 @@ function install(
 		client.Proxy(`Element.prototype.${method}`, {
 			apply(ctx) {
 				const element = ctx.this as Element;
-				if (!isFrame(element) || (offset && ctx.args[0] !== null && ctx.args[0] !== "")) return;
+				if (
+					!isFrame(element) ||
+					(offset && ctx.args[0] !== null && ctx.args[0] !== "")
+				)
+					return;
 				const name = String(ctx.args[offset]).toLowerCase();
 				const value = String(ctx.args[offset + 1]);
 				if (name === "src" && fromSrc(element, value)) ctx.return(undefined);
@@ -135,9 +171,12 @@ function install(
 			apply(ctx) {
 				const child = children.get(ctx.this as Element);
 				if (!child) return;
-				const attribute = String(ctx.args[name === "getAttribute" ? 0 : 1]).toLowerCase();
+				const attribute = String(
+					ctx.args[name === "getAttribute" ? 0 : 1],
+				).toLowerCase();
 				if (attribute === "srcdoc") ctx.return(child.srcdoc ?? null);
-				else if (attribute === "src" && child.src !== undefined) ctx.return(child.src);
+				else if (attribute === "src" && child.src !== undefined)
+					ctx.return(child.src);
 			},
 		});
 
@@ -153,7 +192,8 @@ function install(
 	// the above
 	const observer = () =>
 		new MutationObserver((records) => {
-			for (const record of records) for (const node of Array.from(record.addedNodes)) scan(node);
+			for (const record of records)
+				for (const node of Array.from(record.addedNodes)) scan(node);
 		}).observe(page.document, { subtree: true, childList: true });
 	observer();
 	tap.tap(client.hooks.written, observer);
@@ -165,15 +205,25 @@ function install(
 			async ({ source }) => {
 				let found: (Child & { src?: string }) | undefined;
 				for (const element of Array.from(
-					Reflect_apply(querySelectorAll, page.document, ["iframe,frame"]) as NodeListOf<HTMLIFrameElement>
+					Reflect_apply(querySelectorAll, page.document, [
+						"iframe,frame",
+					]) as NodeListOf<HTMLIFrameElement>,
 				))
 					if (element.contentWindow === source) found = children.get(element);
 				if (!found || !state.host) return null;
 				const { id, navigation, html } = found;
-				const answer = await state.host.call("connect", { id, navigation, html });
-				return { port: answer.port, payload: answer.payload, frame: answer.frame };
+				const answer = await state.host.call("connect", {
+					id,
+					navigation,
+					html,
+				});
+				return {
+					port: answer.port,
+					payload: answer.payload,
+					frame: answer.frame,
+				};
 			},
-			{ key: state.key }
+			{ key: state.key },
 		);
 	let stop = relay();
 	tap.tap(client.hooks.written, () => {

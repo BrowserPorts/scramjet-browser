@@ -79,15 +79,29 @@ const UNSCRIPTABLE =
  * opaque response blocking, strict module and stylesheet types) are made here. A page that names a
  * missing script gets its HTML error page, which must fail as it does natively rather than run.
  */
-function refuseMime(response: Response, url: URL, kind: "script" | "style" | "other", isModule: boolean) {
+function refuseMime(
+	response: Response,
+	url: URL,
+	kind: "script" | "style" | "other",
+	isModule: boolean,
+) {
 	if (kind === "other") return;
-	const type = (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
-	const nosniff = /^\s*nosniff\s*$/i.test(response.headers.get("x-content-type-options") ?? "");
+	const type = (response.headers.get("content-type") ?? "")
+		.split(";")[0]!
+		.trim()
+		.toLowerCase();
+	const nosniff = /^\s*nosniff\s*$/i.test(
+		response.headers.get("x-content-type-options") ?? "",
+	);
 	const refused =
 		kind === "style"
 			? type !== "text/css"
-			: !isJavascriptMimeType(type) && (isModule || nosniff || UNSCRIPTABLE.test(type));
-	if (refused) throw new TypeError(`${url.href} is ${type || "untyped"}, which does not load as a ${kind}`);
+			: !isJavascriptMimeType(type) &&
+				(isModule || nosniff || UNSCRIPTABLE.test(type));
+	if (refused)
+		throw new TypeError(
+			`${url.href} is ${type || "untyped"}, which does not load as a ${kind}`,
+		);
 }
 
 function header(headers: RawHeaders, name: string): string | null {
@@ -109,7 +123,7 @@ export class ScramjetMinimalClient extends HookClient {
 		createWebSocket(
 			remote: string | URL,
 			protocols?: string | string[],
-			requestHeaders?: RawHeaders
+			requestHeaders?: RawHeaders,
 		): TransportSocket;
 	};
 	codec: UrlCodec;
@@ -139,28 +153,33 @@ export class ScramjetMinimalClient extends HookClient {
 	readonly nativeFetch: typeof fetch;
 
 	#direct: Set<string>;
+	#written = false;
 
 	constructor(
 		global: typeof globalThis,
 		public config: ScramjetMinimalConfig,
-		public options: ScramjetMinimalOptions
+		public options: ScramjetMinimalOptions,
 	) {
 		super(global);
 		this.transport = new LazyTransport(options.transport);
 		this.bare = new BareCompatibleClient(
-			this.transport as never
+			this.transport as never,
 		) as unknown as ScramjetMinimalClient["bare"];
 		this.nativeFetch = global.fetch.bind(global);
 		this.codec = createCodec(config.codec);
-		const direct = config.direct ?? [new NativeURL(this.base).origin];
+		const direct = config.direct ?? [new NativeURL(this.documentUrl).origin];
 		this.#direct = new Set(
 			direct
 				.filter((origin) => origin && origin !== "null")
-				.map((origin) => new NativeURL(origin).origin)
+				.map((origin) => new NativeURL(origin).origin),
 		);
+		Tap.tap(this.hooks.written, () => {
+			this.#written = true;
+		});
 	}
 
-	get base(): string {
+	/** This document's own URL (or worker script URL), independent of any <base> element */
+	get documentUrl(): string {
 		if (this.config.base) return this.config.base;
 		const document = (
 			this.global as typeof globalThis & { document?: Document }
@@ -168,9 +187,25 @@ export class ScramjetMinimalClient extends HookClient {
 		return document?.baseURI ?? this.global.location.href;
 	}
 
+	/** Base URL for resolving relative references: the written document's baseURI once written, else documentUrl */
+	get resolutionBase(): string {
+		if (this.#written) {
+			const document = (
+				this.global as typeof globalThis & { document?: Document }
+			).document;
+			if (document?.baseURI && !document.baseURI.startsWith("about:"))
+				return document.baseURI;
+		}
+		return this.documentUrl;
+	}
+
+	get base(): string {
+		return this.documentUrl;
+	}
+
 	get origin(): string {
 		if (this.config.origin) return this.config.origin;
-		const base = new NativeURL(this.base);
+		const base = new NativeURL(this.documentUrl);
 		const original = this.codec.decode(base);
 		return original ? new NativeURL(original).origin : base.origin;
 	}
@@ -179,7 +214,7 @@ export class ScramjetMinimalClient extends HookClient {
 	 * Resolves a URL the way the page would, mapped into the codec's space when the codec owns it,
 	 * or null when it is not a URL at all.
 	 */
-	resolve(input: string | URL, base = this.base): URL | null {
+	resolve(input: string | URL, base = this.resolutionBase): URL | null {
 		let url: URL;
 		try {
 			url = new NativeURL(String(input), base);
@@ -191,7 +226,10 @@ export class ScramjetMinimalClient extends HookClient {
 	}
 
 	/** Where a URL goes, and the URL the browser loads when it loads it itself */
-	decide(url: URL, method = "GET"): { route: ScramjetMinimalRoute; url: string } {
+	decide(
+		url: URL,
+		method = "GET",
+	): { route: ScramjetMinimalRoute; url: string } {
 		const props = { route: this.#route(url), url: url.href };
 		// Without native routes, an original URL the codec owns still travels as its encoded URL
 		if (
@@ -220,7 +258,7 @@ export class ScramjetMinimalClient extends HookClient {
 		const host = url.hostname.toLowerCase();
 		if (
 			this.config.blocked?.some(
-				(blocked) => host === blocked || host.endsWith(`.${blocked}`)
+				(blocked) => host === blocked || host.endsWith(`.${blocked}`),
 			)
 		)
 			return "blocked";
@@ -254,11 +292,15 @@ export class ScramjetMinimalClient extends HookClient {
 		await Tap.dispatchSeries(
 			this.hooks.fetch.request,
 			{ route: this.route(new NativeURL(request.url)) },
-			asked
+			asked,
 		);
 		const response = await (asked.response ?? this.#follow(asked.request));
 		const answered = { response };
-		await Tap.dispatchSeries(this.hooks.fetch.response, { request: asked.request }, answered);
+		await Tap.dispatchSeries(
+			this.hooks.fetch.response,
+			{ request: asked.request },
+			answered,
+		);
 		return answered.response;
 	}
 
@@ -301,26 +343,27 @@ export class ScramjetMinimalClient extends HookClient {
 			const head = method === "HEAD";
 			const ranged = head && !headers.some(([name]) => /^range$/i.test(name));
 			// A route hook may send the request to another URL, such as a file's original location
-			const target = decided.url === url.href ? url : new NativeURL(decided.url);
+			const target =
+				decided.url === url.href ? url : new NativeURL(decided.url);
 			const response = await this.transport.request(
 				target,
 				head ? "GET" : method,
 				body,
 				ranged ? [...headers, ["Range", "bytes=0-0"]] : headers,
-				signal
+				signal,
 			);
 			if (head) {
 				await new Response(response.body as BodyInit)
 					.arrayBuffer()
 					.catch(() => undefined);
 				const total = /\/(\d+)\s*$/.exec(
-					header(response.headers, "content-range") ?? ""
+					header(response.headers, "content-range") ?? "",
 				)?.[1];
 				if (ranged && (response.status === 206 || response.status === 416)) {
 					response.status = 200;
 					response.statusText = "OK";
 					response.headers = response.headers.filter(
-						([name]) => !/^content-(range|length)$/i.test(name)
+						([name]) => !/^content-(range|length)$/i.test(name),
 					);
 					response.headers.push(["Content-Length", total ?? "0"]);
 				}
@@ -359,7 +402,7 @@ export class ScramjetMinimalClient extends HookClient {
 					status: response.status,
 					statusText: response.statusText,
 					headers: this.#headers(response.headers),
-				}
+				},
 			);
 			Object_defineProperty(result, "url", { value: url.href });
 			Object_defineProperty(result, "redirected", { value: hop > 0 });
@@ -384,14 +427,18 @@ export class ScramjetMinimalClient extends HookClient {
 	blob(
 		url: URL,
 		kind: "script" | "style" | "other" = "other",
-		isModule = false
+		isModule = false,
 	): Promise<string> {
 		const key = `${kind} ${isModule} ${url.href}`;
 		let pending = this.#blobs.get(key);
 		if (!pending) {
 			pending = (async () => {
 				const props = { response: await this.fetch(new Request(url.href)) };
-				await Tap.dispatchSeries(this.hooks.resource, { url, kind, isModule }, props);
+				await Tap.dispatchSeries(
+					this.hooks.resource,
+					{ url, kind, isModule },
+					props,
+				);
 				const response = props.response;
 				if (!response.ok)
 					throw new TypeError(`${url.href} answered ${response.status}`);
@@ -420,7 +467,11 @@ export class ScramjetMinimalClient extends HookClient {
 	}
 
 	/** Transforms code synchronously before a native execution entry point sees it */
-	javascript(source: string, url: string | null = null, isModule = false): string {
+	javascript(
+		source: string,
+		url: string | null = null,
+		isModule = false,
+	): string {
 		const props = { source };
 		Tap.dispatchSync(this.hooks.javascript, { url, isModule }, props);
 		return props.source;
@@ -434,22 +485,23 @@ export class ScramjetMinimalClient extends HookClient {
 	async css(text: string, base: URL, absolute = true): Promise<string> {
 		const swaps = new NativeMap<string, Promise<string>>();
 		rewriteCssUrls(text, (raw, kind) => {
-			if (
-				swaps.has(raw) ||
-				raw.startsWith("#")
-			)
-				return raw;
+			if (swaps.has(raw) || raw.startsWith("#")) return raw;
 			const url = this.resolve(raw, base.href);
-			if (!url || ["data:", "blob:", "about:"].includes(url.protocol)) return raw;
+			if (!url || ["data:", "blob:", "about:"].includes(url.protocol))
+				return raw;
 			const route = this.route(url);
 			// A reference that fails leaves its URL, which fails to load as it would have, rather than
 			// failing the whole stylesheet
-			if (route === "wisp" || route === "plugin" || this.config.resourceTransforms)
+			if (
+				route === "wisp" ||
+				route === "plugin" ||
+				this.config.resourceTransforms
+			)
 				swaps.set(
 					raw,
 					this.blob(url, kind === "import" ? "style" : "other").catch(
-						() => url.href
-					)
+						() => url.href,
+					),
 				);
 			else if (absolute || url.href !== new NativeURL(raw, base).href)
 				swaps.set(raw, Promise.resolve(url.href));
