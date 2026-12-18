@@ -47,6 +47,7 @@ function install(
 	const nativeSet = page.Element.prototype.setAttribute;
 	const nativeGet = page.Element.prototype.getAttribute;
 	const querySelectorAll = page.Element.prototype.querySelectorAll;
+	const documentQuerySelectorAll = page.Document.prototype.querySelectorAll;
 	const set = (element: Element, name: string, value: string) =>
 		Reflect_apply(nativeSet, element, [name, value]);
 	const get = (element: Element, name: string) =>
@@ -114,13 +115,26 @@ function install(
 		if (!node || typeof node !== "object" || (node as Node).nodeType !== 1)
 			return;
 		const element = node as Element;
-		check(element);
-		for (const child of Array.from(
-			Reflect_apply(querySelectorAll, element, [
-				"iframe,frame",
-			]) as NodeListOf<Element>,
-		))
-			check(child);
+		// In a hardened page, records can hand over a facade of a node the hardening runtime keeps
+		// to itself, which native DOM methods refuse with a TypeError. Pass over it rather than
+		// aborting the rest of the batch.
+		try {
+			check(element);
+		} catch (error) {
+			if (!(error instanceof TypeError)) throw error;
+		}
+		let kids: Element[];
+		try {
+			kids = Array.from(
+				Reflect_apply(querySelectorAll, element, [
+					"iframe,frame",
+				]) as NodeListOf<Element>,
+			);
+		} catch (error) {
+			if (!(error instanceof TypeError)) throw error;
+			return;
+		}
+		for (const child of kids) check(child);
 	};
 
 	for (const name of ["HTMLIFrameElement", "HTMLFrameElement"]) {
@@ -205,7 +219,7 @@ function install(
 			async ({ source }) => {
 				let found: (Child & { src?: string }) | undefined;
 				for (const element of Array.from(
-					Reflect_apply(querySelectorAll, page.document, [
+					Reflect_apply(documentQuerySelectorAll, page.document, [
 						"iframe,frame",
 					]) as NodeListOf<HTMLIFrameElement>,
 				))
