@@ -147,6 +147,16 @@ export type CodeRewriterHooks = {
 		};
 		props: { source: string };
 	};
+	/** async guest javascript transform for fetched scripts, dispatched in series before `javascript` */
+	javascriptAsync: {
+		context: {
+			url: string | null;
+			meta: URLMeta;
+			isModule: boolean;
+			functionBody?: boolean;
+		};
+		props: { source: string };
+	};
 	css: {
 		context: {
 			meta: URLMeta;

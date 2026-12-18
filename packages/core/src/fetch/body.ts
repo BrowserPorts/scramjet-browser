@@ -12,6 +12,7 @@ import {
 	rewriteCss,
 	rewriteHtml,
 	rewriteJs,
+	rewriteJsAsync,
 	rewriteWorkers,
 } from "@/shared";
 import { sniffEncoding } from "@/shared/sniffEncoding";
@@ -67,7 +68,7 @@ export async function rewriteBody(
 					return response.body;
 				}
 
-				let rewritten = rewriteJs(
+				let rewritten = await rewriteJsAsync(
 					new _Uint8Array(await response.arrayBuffer()),
 					response.url,
 					handler.context,

@@ -206,3 +206,73 @@ export function rewriteJs(
 		}
 	}
 }
+
+export async function rewriteJsAsync(
+	js: string | Uint8Array,
+	url: string | null,
+	context: ScramjetContext,
+	meta: URLMeta,
+	isModule = false,
+	client?: ScramjetClient,
+	handlerPrelude = "",
+	functionBody = false,
+): Promise<string | Uint8Array> {
+	if (flagEnabled("realmExecution", context)) {
+		return realmScriptFor(context.config, js, url, isModule, functionBody);
+	}
+
+	let rewritten = false;
+	try {
+		const res = rewriteJsWasm(
+			js,
+			url,
+			context,
+			meta,
+			isModule,
+			!client,
+			handlerPrelude,
+		);
+
+		if (client && flagEnabled("sourcemaps", context)) {
+			registerRewrites(client, res.map, res.tag);
+		}
+
+		if (flagEnabled("rewriterLogs", context)) {
+			for (const error of res.errors) {
+				dbg.error("oxc parse error", error);
+			}
+		}
+
+		rewritten = true;
+		const hooks = context.hooks?.rewriter.code;
+		if (hooks) {
+			const result = {
+				source:
+					typeof res.js === "string"
+						? res.js
+						: (TextDecoder_decode(res.js) as string),
+			};
+			const ctx = { url, meta, isModule, functionBody };
+			// Async code-rewriter taps run before sync javascript taps; sync tappers that run after
+			// hardening can still inspect or skip via their own source tracking.
+			await Tap.dispatchSeries(hooks.javascriptAsync, ctx, result);
+			Tap.dispatchSync(hooks.javascript, ctx, result);
+			return result.source;
+		}
+
+		return res.js;
+	} catch (err) {
+		if (rewritten) throw err;
+		dbg.warn(
+			"failed rewriting js for",
+			url || "(unknown)",
+			err.message,
+			typeof js !== "string" ? TextDecoder_decode(js) : js,
+		);
+		if (flagEnabled("allowInvalidJs", context)) {
+			return js;
+		} else {
+			throw err;
+		}
+	}
+}
