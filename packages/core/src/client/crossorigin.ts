@@ -508,9 +508,10 @@ export function wrapWindowFor(
 ): Window | null {
 	if (!targetWindow) return null;
 
-	// If already a cross-origin proxy from another viewer, unwrap to the real window
+	// If already a cross-origin proxy or facade, unwrap to the real window
+	const unwrappedTarget = viewer.unwrapFacade(targetWindow);
 	const realTarget =
-		viewer.box.crossOriginWindows.get(targetWindow) ?? targetWindow;
+		viewer.box.crossOriginWindows.get(unwrappedTarget) ?? unwrappedTarget;
 
 	if (realTarget === (viewer.global as unknown as Window)) {
 		return realTarget;
@@ -552,19 +553,22 @@ export function wrapWindowFor(
 	};
 
 	const blurFn = makeViewerMethod(viewer, "blur", "", (thisArg) => {
-		const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+		const unwrapped = viewer.unwrapFacade(thisArg);
+		const real = viewer.box.crossOriginWindows.get(unwrapped) ?? unwrapped;
 		const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
 		new tc.native.window(real).blur();
 	});
 
 	const closeFn = makeViewerMethod(viewer, "close", "", (thisArg) => {
-		const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+		const unwrapped = viewer.unwrapFacade(thisArg);
+		const real = viewer.box.crossOriginWindows.get(unwrapped) ?? unwrapped;
 		const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
 		new tc.native.window(real).close();
 	});
 
 	const focusFn = makeViewerMethod(viewer, "focus", "", (thisArg) => {
-		const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+		const unwrapped = viewer.unwrapFacade(thisArg);
+		const real = viewer.box.crossOriginWindows.get(unwrapped) ?? unwrapped;
 		const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
 		new tc.native.window(real).focus();
 	});
@@ -576,7 +580,8 @@ export function wrapWindowFor(
 		"postMessage",
 		"message",
 		(thisArg, args) => {
-			const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+			const unwrapped = viewer.unwrapFacade(thisArg);
+			const real = viewer.box.crossOriginWindows.get(unwrapped) ?? unwrapped;
 			if (viewer.realm) {
 				return viewer.realm.postWindowMessage(
 					real as Window,

@@ -196,10 +196,10 @@ export default function (client: ScramjetClient, self: Self) {
 		hashchange: {
 			props: {
 				oldURL(this: HashChangeEvent) {
-					return client.unrewriteUrl(this.oldURL);
+					return client.exposeUrlFragment(client.unrewriteUrl(this.oldURL));
 				},
 				newURL(this: HashChangeEvent) {
-					return client.unrewriteUrl(this.newURL);
+					return client.exposeUrlFragment(client.unrewriteUrl(this.newURL));
 				},
 			},
 		},

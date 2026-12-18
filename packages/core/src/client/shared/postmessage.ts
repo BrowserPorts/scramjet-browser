@@ -123,7 +123,9 @@ export default function (client: ScramjetClient, self: Self) {
 						// `checkReceiver` from `Intercept`, so the brand check is a side
 						// effect free native getter on the page's own receiver. `super` is
 						// no use on a GlobalScope static - see `GlobalScope` in client.ts
-						const realTarget = client.box.crossOriginWindows.get(this) ?? this;
+						const unwrapped = client.unwrapFacade(this);
+						const realTarget =
+							client.box.crossOriginWindows.get(unwrapped) ?? unwrapped;
 						const native = new client.native.window(realTarget);
 						void native.closed;
 

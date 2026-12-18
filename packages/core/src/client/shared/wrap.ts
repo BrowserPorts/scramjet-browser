@@ -70,6 +70,11 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 		wrappedTop = current;
 	}
 
+	const exposeManagedWindow = (w: Window | null): Window | null => {
+		if (!w || client.box.crossOriginWindows.has(w)) return w;
+		return client.exposeFacade(w);
+	};
+
 	return function (identifier: any) {
 		if (identifier === self.location) return client.locationProxy;
 		if (identifier === self.eval) {
@@ -77,9 +82,27 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 		}
 		if (iswindow) {
 			if (identifier === self.parent) {
-				return wrapWindowFor(client, wrappedParent);
+				return exposeManagedWindow(wrapWindowFor(client, wrappedParent));
 			} else if (identifier === self.top) {
-				return wrapWindowFor(client, wrappedTop);
+				return exposeManagedWindow(wrapWindowFor(client, wrappedTop));
+			}
+		}
+		if (
+			client.facadeBridge &&
+			identifier !== null &&
+			(typeof identifier === "object" || typeof identifier === "function")
+		) {
+			const raw = client.facadeBridge.unwrap(identifier);
+			if (raw !== identifier) {
+				if (raw === self.location) return client.locationProxy;
+				if (raw === self.eval) return client.indirectEval;
+				if (iswindow) {
+					if (raw === self.parent) {
+						return exposeManagedWindow(wrapWindowFor(client, wrappedParent));
+					} else if (raw === self.top) {
+						return exposeManagedWindow(wrapWindowFor(client, wrappedTop));
+					}
+				}
 			}
 		}
 		return identifier;
@@ -187,11 +210,15 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 				if (this === self || this === self.document) {
 					return client.locationProxy;
 				}
+				const raw = client.unwrapFacade(this);
+				if (raw !== this && (raw === self || raw === self.document)) {
+					return client.locationProxy;
+				}
 
 				try {
 					return this.location;
 				} catch (error) {
-					if (sameLocationAccessor(this, "get", error))
+					if (sameLocationAccessor(raw, "get", error))
 						return client.locationProxy;
 					throw error;
 				}
@@ -202,10 +229,16 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 
 					return;
 				}
+				const raw = client.unwrapFacade(this);
+				if (raw !== this && (raw === self || raw === self.document)) {
+					client.url = value;
+
+					return;
+				}
 				try {
 					this.location = value;
 				} catch (error) {
-					if (sameLocationAccessor(this, "set", error)) {
+					if (sameLocationAccessor(raw, "set", error)) {
 						client.url = value;
 
 						return;
@@ -267,8 +300,11 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	// we have to use an IIFE to avoid duplicating side-effects in the getter
 	Object_defineProperty(self, client.config.globals.trysetfn, {
 		value: function (lhs: any, op: string, rhs: any) {
-			if (client.box.locations.has(lhs)) {
-				lhs.href = rhs;
+			const targetClient =
+				client.box.locations.get(lhs) ??
+				client.box.locations.get(client.unwrapFacade(lhs));
+			if (targetClient) {
+				targetClient.url = op === "+=" ? targetClient.url.href + rhs : rhs;
 				return true;
 			}
 
@@ -318,12 +354,23 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	// page's own, whatever they are called
 	const objectPrototype = self.Object.prototype;
 	const nullPrototyped = new _WeakSet<object>();
-	const carriesShimKeys = (target: unknown) =>
-		target === self ||
-		target === objectPrototype ||
-		(typeof target === "object" &&
-			target !== null &&
-			nullPrototyped.has(target));
+	const carriesShimKeys = (target: unknown) => {
+		if (
+			target === self ||
+			target === objectPrototype ||
+			(typeof target === "object" &&
+				target !== null &&
+				nullPrototyped.has(target))
+		)
+			return true;
+		const raw = client.unwrapFacade(target);
+		return (
+			raw !== target &&
+			(raw === self ||
+				raw === objectPrototype ||
+				(typeof raw === "object" && raw !== null && nullPrototyped.has(raw)))
+		);
+	};
 
 	// The rewriter turns `o.parent` into `o.<base>parent`, which finds the
 	// accessor above on Object.prototype and so reads and writes `o.parent`.
@@ -497,11 +544,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		args: unknown[],
 	) => {
 		const obj = args[0];
-		if (
-			obj === self ||
-			obj === objectPrototype ||
-			(typeof obj === "object" && obj !== null && nullPrototyped.has(obj))
-		) {
+		if (carriesShimKeys(obj)) {
 			const raw = args[1];
 			const key = toPropertyKey(raw);
 			if (isShimKey(key)) return undefined;
@@ -523,11 +566,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	);
 	installFastShimGuard(self.Object, "hasOwn", (target, thisArg, args) => {
 		const obj = args[0];
-		if (
-			obj === self ||
-			obj === objectPrototype ||
-			(typeof obj === "object" && obj !== null && nullPrototyped.has(obj))
-		) {
+		if (carriesShimKeys(obj)) {
 			const raw = args[1];
 			const key = toPropertyKey(raw);
 			if (isShimKey(key)) return false;
@@ -540,13 +579,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		objectPrototype,
 		"hasOwnProperty",
 		(target, thisArg, args) => {
-			if (
-				thisArg === self ||
-				thisArg === objectPrototype ||
-				(typeof thisArg === "object" &&
-					thisArg !== null &&
-					nullPrototyped.has(thisArg))
-			) {
+			if (carriesShimKeys(thisArg)) {
 				const raw = args[0];
 				const key = toPropertyKey(raw);
 				if (isShimKey(key)) return false;

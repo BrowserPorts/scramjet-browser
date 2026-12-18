@@ -161,7 +161,12 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 					// (see `rewriteUrl`), so the native setter's own steps are
 					// the right ones - including doing nothing at all when the
 					// fragment is unchanged
-					self.location.hash = args[0];
+					const conceal = client.facadeBridge?.concealFragment;
+					const rawHash = args[0];
+					self.location.hash =
+						conceal && typeof rawHash !== "symbol"
+							? conceal(String(rawHash))
+							: rawHash;
 					Tap.dispatch(
 						client.hooks.lifecycle.navigate,
 						{
@@ -213,6 +218,9 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 				if (that !== fakeLocation) {
 					return Reflect_apply(target, that, args);
 				}
+				if (typeof args[0] !== "symbol") {
+					args[0] = client.concealUrlFragment(String(args[0]));
+				}
 				args[0] = client.rewriteUrl(args[0], { navigateType: "location" });
 				Reflect_apply(target, self.location, args);
 				Tap.dispatch(
@@ -236,6 +244,9 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 			proxy = wrapFn(nativeFn, (target, that, args) => {
 				if (that !== fakeLocation) {
 					return Reflect_apply(target, that, args);
+				}
+				if (typeof args[0] !== "symbol") {
+					args[0] = client.concealUrlFragment(String(args[0]));
 				}
 				args[0] = client.rewriteUrl(args[0], { navigateType: "location" });
 				Reflect_apply(target, self.location, args);

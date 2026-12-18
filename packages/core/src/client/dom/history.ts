@@ -72,6 +72,12 @@ export default function (client: ScramjetClient, _self: Self) {
 			client.box.historyUrls.set(relevantclient, urls);
 		}
 
+		const conceal = relevantclient.facadeBridge?.concealFragment;
+		if (conceal && parsed.hash) {
+			const mapped = conceal(parsed.hash);
+			if (mapped !== parsed.hash) parsed.hash = mapped;
+		}
+
 		const [site, fragment] = splitFragment(parsed.href);
 		const known = urls.get(site);
 		if (known !== undefined) return known + (fragment ?? "");
