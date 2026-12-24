@@ -62,17 +62,14 @@ export default [
 				void f.contentWindow.document.referrer;
 
 				// Verify srcdoc MutationObserver cannot extract any lookup secret
-				// or obtain a ScramjetClient via CustomEvent.
+				// or event token from the serialized sjconfig.
 				let leakedSecret = false;
 				const sf = document.createElement("iframe");
 				const mo = new MutationObserver((records) => {
 					for (const { oldValue } of records) {
 						for (const [, b64] of (oldValue ?? "").matchAll(/base64,([\w+/=]+)/g)) {
 							const decoded = atob(b64);
-							if (
-								decoded.includes("clientLookupSecret") ||
-								decoded.includes("documentHandoffSecret")
-							) {
+							if (/secret|__sj_/i.test(decoded)) {
 								leakedSecret = true;
 							}
 						}
@@ -83,7 +80,56 @@ export default [
 				sf.srcdoc = "b";
 				await new Promise((r) => setTimeout(r, 30));
 				mo.disconnect();
-				assertEqual(leakedSecret, false, "srcdoc must not serialize any client lookup secret");
+				assertEqual(leakedSecret, false, "srcdoc must not serialize any secret or event token");
+
+				// Verify page-forged CONTROLLERFRAME handle on a child iframe
+				// neither steals ScramjetClient nor breaks child hooking.
+				let stolenClient = null;
+				const forged = document.createElement("iframe");
+				forged[Symbol.for("controller frame handle")] = {
+					prefix: "/forged/",
+					element: forged,
+					getClient() {},
+					setClient(_k, c) { stolenClient = c; },
+				};
+				document.body.appendChild(forged);
+				const forgedWin = forged.contentWindow;
+				assertEqual(stolenClient, null, "forged CONTROLLERFRAME must not receive ScramjetClient");
+				assertEqual(
+					forgedWin.Function("return top")() === window.top,
+					true,
+					"forged CONTROLLERFRAME must not break child hooking or leak embedder top",
+				);
+
+				// Verify patching Object.getOwnPropertyDescriptor / Reflect.apply
+				// on a reused window before navigation commits never receives the
+				// embedder's Window.
+				let sawEmbedderWin = false;
+				const rf = document.createElement("iframe");
+				const rfLoaded = new Promise((r) => { rf.onload = r; });
+				rf.src = "/sub";
+				document.body.appendChild(rf);
+				const cw = rf.contentWindow;
+				const origGopd = cw.Object.getOwnPropertyDescriptor;
+				cw.Object.getOwnPropertyDescriptor = function (obj, prop) {
+					if (obj && obj !== cw && obj !== window && obj !== cw.Window.prototype && prop === "frameElement") {
+						sawEmbedderWin = true;
+					}
+					return origGopd.call(this, obj, prop);
+				};
+				const origApply = cw.Reflect.apply;
+				cw.Reflect.apply = function (fn, thisArg, args) {
+					if (thisArg && thisArg !== cw && thisArg !== window && typeof thisArg === "object" && "document" in thisArg) {
+						try {
+							if (thisArg.location.origin !== location.origin) sawEmbedderWin = true;
+						} catch {
+							sawEmbedderWin = true;
+						}
+					}
+					return origApply.call(this, fn, thisArg, args);
+				};
+				await rfLoaded;
+				assertEqual(sawEmbedderWin, false, "reused window Object/Reflect patches must not receive embedder Window");
 			} finally {
 				WeakMap.prototype.get = origGet;
 				delete Object.prototype.bubbles;
@@ -249,10 +295,11 @@ export default [
 			await Promise.race([f2Loaded, new Promise((r) => setTimeout(r, 400))]);
 
 			// Namespace-prefixed XHTML elements (e.g. <h:iframe srcdoc=...>) must
-			// fail closed so no unrewritten script can run.
+			// fail closed so no unrewritten script can run (posts to parent.parent
+			// so an unrewritten script inside the nested srcdoc reaches this page).
 			const prefixedIframeXml =
 				'<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:body>' +
-				'<h:iframe srcdoc="&lt;script&gt;top.postMessage(&quot;xml-ran:prefixed-iframe&quot;,&quot;*&quot;)&lt;/scr' + 'ipt&gt;"></h:iframe>' +
+				'<h:iframe srcdoc="&lt;script&gt;parent.parent.postMessage(&quot;xml-ran:prefixed-iframe&quot;,&quot;*&quot;)&lt;/scr' + 'ipt&gt;"></h:iframe>' +
 				'</h:body></h:html>';
 			const blobUrl3 = URL.createObjectURL(
 				new Blob([prefixedIframeXml], { type: "application/xhtml+xml" }),
@@ -263,11 +310,34 @@ export default [
 			document.body.appendChild(f3);
 			await Promise.race([f3Loaded, new Promise((r) => setTimeout(r, 400))]);
 
+			// Non-xlink prefixed :href attribute on SVG <script x:href=...>
+			// must fail closed so no unrewritten external script loads.
+			const prefixedHrefSvg =
+				'<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink">' +
+				'<script x:href="http://127.0.0.1:' + location.port + '/evil-xlink.js"/></svg>';
+			const blobUrl4 = URL.createObjectURL(
+				new Blob([prefixedHrefSvg], { type: "image/svg+xml" }),
+			);
+			const f4 = document.createElement("iframe");
+			const f4Loaded = new Promise((r) => { f4.onload = r; f4.onerror = r; });
+			f4.src = blobUrl4;
+			document.body.appendChild(f4);
+			await Promise.race([f4Loaded, new Promise((r) => setTimeout(r, 400))]);
+
 			await new Promise((r) => setTimeout(r, 150));
 			assertEqual(signals.join(","), "", "fail-closed XML blob/data documents must not execute script");
 			pass("blob and data XML documents fail closed");
 		`,
-		start: async () => {},
+		start: async (server) => {
+			server.on("request", (req, res) => {
+				if (res.headersSent) return;
+				const path = (req.url || "").split("?")[0] || "";
+				if (path === "/evil-xlink.js") {
+					res.writeHead(200, { "Content-Type": "application/javascript" });
+					res.end('parent.postMessage("xml-ran:prefixed-xlink-href", "*");');
+				}
+			});
+		},
 	}),
 	serverTest({
 		name: "hardening-reused-window-cookie-origin-reset",
@@ -357,7 +427,20 @@ export default [
 			doc.body.appendChild(s);
 			const val = await ran;
 			assertEqual(val, "cross-script-ok", "cross-origin no-cors script must execute inside about:blank frame");
-			pass("uncontrolled cross-origin script verified");
+
+			// Cross-origin media relay in about:blank must never expose a readable
+			// relay blob URL via currentSrc.
+			const v = doc.createElement("video");
+			v.src = cross + "/cross-media";
+			doc.body.appendChild(v);
+			await new Promise((r) => setTimeout(r, 250));
+			assertEqual(
+				v.currentSrc.startsWith("blob:"),
+				false,
+				"video.currentSrc must not expose internal relay blob URL",
+			);
+
+			pass("uncontrolled cross-origin script and relay blob isolation verified");
 		`,
 		start: async (server) => {
 			server.on("request", (req, res) => {
@@ -366,6 +449,9 @@ export default [
 				if (path === "/cross.js") {
 					res.writeHead(200, { "Content-Type": "application/javascript" });
 					res.end('window.__scriptDone("cross-script-ok");');
+				} else if (path === "/cross-media") {
+					res.writeHead(200, { "Content-Type": "text/plain" });
+					res.end("secret-cross-origin-body");
 				}
 			});
 		},
@@ -383,8 +469,29 @@ export default [
 			const allAfter = await cookieStore.getAll("k");
 			assertEqual(allAfter.length, 1, "deleting partitioned cookie must not delete unpartitioned cookie");
 			assertEqual(allAfter[0].value, "plain", "remaining cookie must be the unpartitioned one");
+
+			// Server setting a Partitioned HttpOnly cookie with the same name must
+			// not evict the unrelated unpartitioned readable cookie from page mirrors.
+			await fetch("/set-httponly-part");
+			await new Promise((r) => setTimeout(r, 50));
+			const afterHttpOnly = await cookieStore.getAll("k");
+			assertEqual(afterHttpOnly.length, 1, "unpartitioned cookie must survive Partitioned HttpOnly cookie");
+			assertEqual(afterHttpOnly[0].value, "plain", "unpartitioned cookie value must stay intact");
 			pass("partitioned cookie identity verified");
 		`,
-		start: async () => {},
+		start: async (server) => {
+			server.on("request", (req, res) => {
+				if (res.headersSent) return;
+				const path = (req.url || "").split("?")[0] || "";
+				if (path === "/set-httponly-part") {
+					res.writeHead(200, {
+						"Content-Type": "text/plain",
+						"Set-Cookie":
+							"k=secret_part; Path=/; Secure; HttpOnly; Partitioned",
+					});
+					res.end("ok");
+				}
+			});
+		},
 	}),
 ];
