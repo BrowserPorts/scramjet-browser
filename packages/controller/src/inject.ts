@@ -335,7 +335,11 @@ class ExecutionContextWrapper {
 		const onPageHide = (event: PageTransitionEvent) => {
 			if (!event.isTrusted) return;
 			// an inherited context that hides without its parent is gone for good
-			if (!event.persisted) inherited?.dependents.delete(this);
+			if (!event.persisted) {
+				inherited?.dependents.delete(this);
+				this.disconnectAll();
+				return;
+			}
 			this.setHidden(true);
 		};
 		const onPageShow = (event: PageTransitionEvent) => {
@@ -353,6 +357,13 @@ class ExecutionContextWrapper {
 		);
 
 		this.injectScramjet();
+	}
+
+	private disconnectAll(): undefined {
+		this.transport.disconnect();
+		for (const dependent of this.dependents) dependent.disconnectAll();
+		this.dependents.clear();
+		return undefined;
 	}
 
 	private setHidden(hidden: boolean): undefined {

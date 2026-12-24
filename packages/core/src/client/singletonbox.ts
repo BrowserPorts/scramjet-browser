@@ -18,6 +18,7 @@ import {
 } from "@/shared/snapshot";
 import { FakeWebSocketState } from "./shared/requests/WebSocket";
 import { FakeWebSocketStreamState } from "./shared/requests/WebSocketStream";
+import { FakeWebTransportState } from "./shared/requests/WebTransport";
 import type { CspState } from "./csp";
 
 export class SingletonBox {
@@ -194,6 +195,7 @@ export class SingletonBox {
 	socketmap: _WeakMap<WebSocket, FakeWebSocketState> = new _WeakMap();
 	socketstreammap: _WeakMap<WebSocketStream, FakeWebSocketStreamState> =
 		new _WeakMap();
+	webtransportmap: _WeakMap<object, FakeWebTransportState> = new _WeakMap();
 
 	ctors: Record<string, ((...args: any[]) => any)[]> = Object_create(null);
 

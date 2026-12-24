@@ -327,6 +327,13 @@ export const URL_revokeObjectURL = globalThis.URL.revokeObjectURL.bind(
 	globalThis.URL,
 );
 
+// Captured at module load before any client hooks (e.g. shared/postmessage.ts) wrap MessagePort
+export const NativeMessageChannel = globalThis.MessageChannel;
+export const NativeMessagePort_postMessage =
+	globalThis.MessagePort?.prototype.postMessage;
+export const NativeMessagePort_start = globalThis.MessagePort?.prototype.start;
+export const NativeMessagePort_close = globalThis.MessagePort?.prototype.close;
+
 export const Error = globalThis.Error;
 // V8 writes a stack's header line with exactly this, for a DOMException as much
 // as for an Error, so a hand-built stack has to use it too

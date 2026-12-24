@@ -83,6 +83,9 @@ export const messageFields = {
 	clientId: keyedBuild
 		? identityName("$scramjet$data") + "i"
 		: "$scramjet$clientid",
+	workerBootstrap: keyedBuild
+		? identityName("$scramjet$data") + "w"
+		: "$scramjet$workerbootstrap",
 };
 
 const mirrorPrefix = internalAttributePrefix + "-";

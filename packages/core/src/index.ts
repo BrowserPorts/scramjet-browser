@@ -50,6 +50,8 @@ export * from "./shared";
 export * from "./fetch";
 // embedders that answer a fetch hook with a response of their own build it with this
 export { BareResponse } from "@mercuryworkshop/proxy-transports";
+// worker bootstraps reuse RemoteTransport + DeferredPortSink without pulling in window-only inject.ts
+export { DeferredPortSink, RemoteTransport } from "@mercuryworkshop/rpc";
 export * from "./client";
 
 export {

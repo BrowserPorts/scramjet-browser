@@ -12,8 +12,19 @@ import { RpcHelper } from "./helper";
 export type StorageType = "localStorage" | "sessionStorage";
 
 export type StorageMutation =
-	| { type: "setItem"; storageType: StorageType; origin: string; key: string; value: string }
-	| { type: "removeItem"; storageType: StorageType; origin: string; key: string }
+	| {
+			type: "setItem";
+			storageType: StorageType;
+			origin: string;
+			key: string;
+			value: string;
+	  }
+	| {
+			type: "removeItem";
+			storageType: StorageType;
+			origin: string;
+			key: string;
+	  }
 	| { type: "clear"; storageType: StorageType; origin: string };
 
 export type CookieSyncOptions = { clear?: boolean };
@@ -33,11 +44,58 @@ export type CookieSyncUpdate = {
  */
 export type CookieSyncSink = {
 	apply(update: CookieSyncUpdate): unknown;
-	track(entries: SerializedCookieSyncEntry[], applied: Promise<unknown>): Promise<unknown>;
+	track(
+		entries: SerializedCookieSyncEntry[],
+		applied: Promise<unknown>,
+	): Promise<unknown>;
 };
 
+export type WebTransportOpenRequest = {
+	url: string;
+	serverCertificateHashes?: Uint8Array[];
+	allowPooling?: boolean;
+	congestionControl?: string;
+	requireUnreliable?: boolean;
+	origin: string;
+	port: MessagePort;
+	proxy?: string | null;
+};
+
+export type WebTransportOpenResult =
+	| {
+			result: "success";
+			maxDatagramSize: number;
+			reliability?: "reliable-only" | "supports-unreliable";
+	  }
+	| { result: "failure"; error: string };
+
+export type WebTransportSessionMessage =
+	| { type: "datagram"; data: Uint8Array }
+	| {
+			type: "openBidi";
+			id: number;
+			sendOrder?: number;
+			readPort: MessagePort;
+			writePort: MessagePort;
+	  }
+	| { type: "openUni"; id: number; sendOrder?: number; writePort: MessagePort }
+	| { type: "streamOpened"; id: number }
+	| { type: "streamError"; id: number; message: string }
+	| { type: "incomingBidi"; readPort: MessagePort; writePort: MessagePort }
+	| { type: "incomingUni"; readPort: MessagePort }
+	| { type: "close"; closeCode: number; reason: string; isError?: boolean };
+
+export type WebTransportStreamMessage =
+	| { type: "chunk"; data: Uint8Array }
+	| { type: "ack"; bytes: number }
+	| { type: "credit"; bytes: number }
+	| { type: "eof" }
+	| { type: "reset"; code: number; reason: string }
+	| { type: "stopSending"; code: number; reason: string };
+
 export type TransportToController = {
-	linkWorkerTransport: [{ port: MessagePort }];
+	linkWorkerTransport: [{ port: MessagePort; channelId?: string }];
+	disconnectTransport: [{ channelId?: string } | undefined];
 	request: [
 		{
 			remote: string;
@@ -74,6 +132,7 @@ export type TransportToController = {
 			| { result: "failure"; error: string }
 		),
 	];
+	openWebTransport: [WebTransportOpenRequest, WebTransportOpenResult];
 };
 
 export type ControllerToTransport = {
@@ -102,10 +161,127 @@ type ProxyAwareTransport = ProxyTransport & {
 	): ReturnType<ProxyTransport["request"]>;
 };
 
+// Snapshot before any page script or proxy hook can replace global MessageChannel/MessagePort/MessageEvent
+const NativeMessageChannel = MessageChannel;
 const MessagePort_postMessage = MessagePort.prototype.postMessage;
+const MessagePort_start = MessagePort.prototype.start;
+const MessagePort_close = MessagePort.prototype.close;
+const EventTarget_addEventListener = EventTarget.prototype.addEventListener;
+const MessageEvent_data = Object.getOwnPropertyDescriptor(
+	MessageEvent.prototype,
+	"data",
+)?.get;
 const post = (port: MessagePort, data: any, transfer?: Transferable[]) => {
 	MessagePort_postMessage.call(port, data, transfer as any);
 };
+const readMessageData = (ev: MessageEvent): any =>
+	MessageEvent_data ? MessageEvent_data.call(ev) : ev.data;
+const listenPortMessage = (
+	port: MessagePort,
+	onMessage: (data: any) => void,
+	onError?: (ev: Event) => void,
+) => {
+	EventTarget_addEventListener.call(port, "message", (ev: Event) => {
+		onMessage(readMessageData(ev as MessageEvent));
+	});
+	if (onError) {
+		EventTarget_addEventListener.call(port, "messageerror", onError);
+	}
+};
+
+/**
+ * An `RpcSink` that queues outbound RPC messages until a `MessagePort` is attached
+ * asynchronously (used by dedicated workers whose transport port arrives in the first
+ * bootstrap message from their parent realm).
+ */
+export class DeferredPortSink {
+	private port: MessagePort | null = null;
+	private closed = false;
+	private failureReason: Error | null = null;
+	private queue: Array<{ data: any; transfer?: Transferable[] }> = [];
+	private helper: RpcHelper<
+		ControllerToTransport,
+		TransportToController
+	> | null = null;
+
+	channel(
+		_id: string,
+		methods: MethodsDefinition<ControllerToTransport>,
+	): RpcHelper<ControllerToTransport, TransportToController> {
+		this.helper = new RpcHelper<ControllerToTransport, TransportToController>(
+			methods,
+			"transport",
+			(data, transfer) => {
+				if (this.closed) {
+					this.rejectPending(
+						this.failureReason ?? new Error("Worker transport is closed"),
+					);
+					return;
+				}
+				if (this.port) {
+					post(this.port, data, transfer);
+				} else {
+					this.queue.push({ data, transfer });
+				}
+			},
+		);
+		return this.helper;
+	}
+
+	private rejectPending(error: Error): void {
+		if (!this.helper) return;
+		for (const cb of this.helper.promiseCallbacks.values()) {
+			cb.reject(error);
+		}
+		this.helper.promiseCallbacks.clear();
+	}
+
+	attach(port: MessagePort): void {
+		if (this.closed || this.port) {
+			try {
+				MessagePort_close.call(port);
+			} catch {
+				// ignore
+			}
+			return;
+		}
+		this.port = port;
+		listenPortMessage(
+			port,
+			(data) => {
+				this.helper?.recieve(data);
+			},
+			(ev) => {
+				console.error("onmessageerror (this should never happen!)", ev);
+			},
+		);
+		MessagePort_start.call(port);
+		const queued = this.queue.splice(0);
+		for (let i = 0; i < queued.length; i++) {
+			const item = queued[i];
+			post(port, item.data, item.transfer);
+		}
+	}
+
+	fail(error: Error): void {
+		this.failureReason = error;
+		this.close();
+		this.rejectPending(error);
+	}
+
+	close(): void {
+		this.closed = true;
+		this.queue.length = 0;
+		if (this.port) {
+			try {
+				MessagePort_close.call(this.port);
+			} catch {
+				// ignore
+			}
+			this.port = null;
+		}
+	}
+}
 
 /** Where a {@link RemoteTransport} sends its RPC messages */
 export type RpcSink =
@@ -113,7 +289,7 @@ export type RpcSink =
 	| {
 			channel(
 				id: string,
-				methods: MethodsDefinition<ControllerToTransport>
+				methods: MethodsDefinition<ControllerToTransport>,
 			): RpcHelper<ControllerToTransport, TransportToController>;
 	  };
 
@@ -141,14 +317,64 @@ export class RemoteTransport implements ProxyTransport {
 	}
 
 	/** Transfers a worker's channel to the controller that owns this transport */
-	async linkWorkerTransport(port: MessagePort): Promise<undefined> {
-		await this.rpc.call("linkWorkerTransport", { port }, [port]);
+	async linkWorkerTransport(
+		port: MessagePort,
+		channelId?: string,
+	): Promise<undefined> {
+		await this.rpc.call("linkWorkerTransport", { port, channelId }, [port]);
 		return undefined;
+	}
+
+	/** Notifies the controller that this transport channel (or a child worker channel) is torn down */
+	disconnect(channelId?: string): undefined {
+		this.rpc
+			.call("disconnectTransport", channelId ? { channelId } : undefined)
+			.catch(() => {});
+		return undefined;
+	}
+
+	/** Opens a proxied WebTransport session through the controller's wisp-rust bridge */
+	async openWebTransport(req: Omit<WebTransportOpenRequest, "port">): Promise<{
+		result: WebTransportOpenResult;
+		port: MessagePort;
+	}> {
+		const channel = new NativeMessageChannel();
+		const port = channel.port1;
+		// Do not start `port` here: early session messages (including #flushParked
+		// frames or an immediate close) stay queued until the caller attaches its
+		// listener and starts the port.
+		try {
+			const result = await this.rpc.call(
+				"openWebTransport",
+				{
+					...req,
+					port: channel.port2,
+				},
+				[channel.port2],
+			);
+			return { result, port };
+		} catch (error) {
+			try {
+				MessagePort_close.call(port);
+			} catch {
+				// ignore
+			}
+			return {
+				result: {
+					result: "failure",
+					error: error instanceof Error ? error.message : String(error),
+				},
+				port,
+			};
+		}
 	}
 
 	private rpc: RpcHelper<ControllerToTransport, TransportToController>;
 	private cookies: CookieSyncSink | undefined;
-	constructor(sink: RpcSink, options: { ready?: boolean; cookies?: CookieSyncSink } = {}) {
+	constructor(
+		sink: RpcSink,
+		options: { ready?: boolean; cookies?: CookieSyncSink } = {},
+	) {
 		this.cookies = options.cookies;
 		const methods: MethodsDefinition<ControllerToTransport> = {
 			ready: async () => {
@@ -168,15 +394,18 @@ export class RemoteTransport implements ProxyTransport {
 			this.rpc = new RpcHelper<ControllerToTransport, TransportToController>(
 				methods,
 				"transport",
-				(data, transfer) => post(port, data, transfer)
+				(data, transfer) => post(port, data, transfer),
 			);
-			port.onmessageerror = (ev) => {
-				console.error("onmessageerror (this should never happen!)", ev);
-			};
-			port.onmessage = (ev) => {
-				this.rpc.recieve(ev.data);
-			};
-			port.start();
+			listenPortMessage(
+				port,
+				(data) => {
+					this.rpc.recieve(data);
+				},
+				(ev) => {
+					console.error("onmessageerror (this should never happen!)", ev);
+				},
+			);
+			MessagePort_start.call(port);
 		}
 		// A link that was handed over already connected needs no ready message
 		if (options.ready) {
@@ -193,12 +422,12 @@ export class RemoteTransport implements ProxyTransport {
 		onmessage: (data: Blob | ArrayBuffer | string) => unknown,
 		onclose: (code: number, reason: string) => unknown,
 		onerror: (error: string) => unknown,
-		options: { proxy?: string | null } = {}
+		options: { proxy?: string | null } = {},
 	): [
 		(data: Blob | ArrayBuffer | string) => unknown,
 		(code: number, reason: string) => unknown,
 	] {
-		const channel = new MessageChannel();
+		const channel = new NativeMessageChannel();
 		const port = channel.port1;
 		let settled = false;
 		const pending: WebSocketMessage[] = [];
@@ -224,7 +453,7 @@ export class RemoteTransport implements ProxyTransport {
 					port: channel.port2,
 					proxy: options.proxy,
 				},
-				[channel.port2]
+				[channel.port2],
 			)
 			.then(
 				(response) => {
@@ -234,17 +463,21 @@ export class RemoteTransport implements ProxyTransport {
 						complete(() => onerror(response.error));
 					}
 				},
-				(error) => complete(() => onerror(String(error)))
+				(error) => complete(() => onerror(String(error))),
 			);
-		port.onmessage = (ev) => {
-			const message = ev.data as WebSocketMessage;
-			if (settled) receive(message);
-			else pending.push(message);
-		};
-		port.onmessageerror = (ev) => {
-			console.error("onmessageerror (this should never happen!)", ev);
-			onerror("Message error in transport port");
-		};
+		listenPortMessage(
+			port,
+			(data) => {
+				const message = data as WebSocketMessage;
+				if (settled) receive(message);
+				else pending.push(message);
+			},
+			(ev) => {
+				console.error("onmessageerror (this should never happen!)", ev);
+				onerror("Message error in transport port");
+			},
+		);
+		MessagePort_start.call(port);
 
 		return [
 			(data) => {
@@ -254,7 +487,7 @@ export class RemoteTransport implements ProxyTransport {
 						type: "data",
 						data: data,
 					},
-					data instanceof ArrayBuffer ? [data] : []
+					data instanceof ArrayBuffer ? [data] : [],
 				);
 			},
 			(code, reason) => {
@@ -273,7 +506,7 @@ export class RemoteTransport implements ProxyTransport {
 		body: BodyInit | null,
 		headers: RawHeaders,
 		_signal: AbortSignal | undefined,
-		options: { proxy?: string | null } = {}
+		options: { proxy?: string | null } = {},
 	): Promise<TransferrableResponse> {
 		return await this.rpc.call("request", {
 			remote: remote.href,
@@ -286,13 +519,16 @@ export class RemoteTransport implements ProxyTransport {
 
 	async sendSetCookie(
 		cookies: Array<{ url: URL; cookie: string }>,
-		options: CookieSyncOptions = {}
+		options: CookieSyncOptions = {},
 	): Promise<undefined> {
 		const entries = cookies.map(({ url, cookie }) => ({
 			url: url.href,
 			cookie,
 		}));
-		const applied = this.rpc.call("sendSetCookie", { cookies: entries, options });
+		const applied = this.rpc.call("sendSetCookie", {
+			cookies: entries,
+			options,
+		});
 		await (this.cookies ? this.cookies.track(entries, applied) : applied);
 		return undefined;
 	}
@@ -313,22 +549,26 @@ export class RemoteTransport implements ProxyTransport {
 
 export type ServeTransportOptions = {
 	linkWorkerTransport?: MethodsDefinition<TransportToController>["linkWorkerTransport"];
+	disconnectTransport?: MethodsDefinition<TransportToController>["disconnectTransport"];
+	openWebTransport?: MethodsDefinition<TransportToController>["openWebTransport"];
 	/** The transport, or a getter for a side that swaps its transport while connected */
 	transport: ProxyTransport | (() => ProxyTransport);
-	resolveProxy?: (url: URL) => string | null | undefined | Promise<string | null | undefined>;
+	resolveProxy?: (
+		url: URL,
+	) => string | null | undefined | Promise<string | null | undefined>;
 	sendSetCookie?: MethodsDefinition<TransportToController>["sendSetCookie"];
 	sendStorageMutation?: MethodsDefinition<TransportToController>["sendStorageMutation"];
 	/** Defaults to ignoring it, for a serving side that sends no cookie updates */
 	setCookieReceiver?: MethodsDefinition<TransportToController>["setCookieReceiver"];
 	/** Lets the serving side rewrite or refuse a request before it leaves */
 	onRequest?: (
-		args: TransportToController["request"][0]
+		args: TransportToController["request"][0],
 	) => void | TransferrableResponse | Promise<void | TransferrableResponse>;
 };
 
 /** The methods that answer a {@link RemoteTransport}, for a port or an RpcLink channel */
 export function remoteTransportMethods(
-	options: ServeTransportOptions
+	options: ServeTransportOptions,
 ): MethodsDefinition<TransportToController> {
 	const refuse = (name: string) => async () => {
 		throw new Error(`${name} is not served on this transport`);
@@ -340,10 +580,32 @@ export function remoteTransportMethods(
 	const proxyFor = async (url: URL, proxy?: string | null) =>
 		proxy ?? (await options.resolveProxy?.(url)) ?? null;
 	return {
-		linkWorkerTransport: options.linkWorkerTransport ?? refuse("linkWorkerTransport"),
+		linkWorkerTransport:
+			options.linkWorkerTransport ?? refuse("linkWorkerTransport"),
+		disconnectTransport: options.disconnectTransport ?? (async () => {}),
+		openWebTransport:
+			options.openWebTransport ??
+			(async (req) => {
+				try {
+					MessagePort_close.call(req.port);
+				} catch {
+					// ignore
+				}
+				return [
+					{
+						result: "failure",
+						error: "WebTransport proxying is not configured on this transport",
+					},
+					[],
+				];
+			}),
 		request: async (args) => {
 			const answered = await options.onRequest?.(args);
-			if (answered) return [answered, answered.body instanceof ReadableStream ? [answered.body] : []];
+			if (answered)
+				return [
+					answered,
+					answered.body instanceof ReadableStream ? [answered.body] : [],
+				];
 			const transport = current();
 			if (!transport.ready) await transport.init();
 			const url = new URL(args.remote);
@@ -353,11 +615,12 @@ export function remoteTransportMethods(
 				args.body,
 				args.headers,
 				undefined,
-				{ proxy: await proxyFor(url, args.proxy) }
+				{ proxy: await proxyFor(url, args.proxy) },
 			);
 			return [
 				response,
-				response.body instanceof ReadableStream || response.body instanceof ArrayBuffer
+				response.body instanceof ReadableStream ||
+				response.body instanceof ArrayBuffer
 					? [response.body]
 					: [],
 			];
@@ -369,7 +632,7 @@ export function remoteTransportMethods(
 		connect: async ({ url, protocols, requestHeaders, port, proxy }) => {
 			let resolve!: (arg: TransportToController["connect"][1]) => unknown;
 			const promise = new Promise<TransportToController["connect"][1]>(
-				(res) => (resolve = res)
+				(res) => (resolve = res),
 			);
 			const transport = current();
 			if (!transport.ready) await transport.init();
@@ -384,7 +647,7 @@ export function remoteTransportMethods(
 				(data) => {
 					port.postMessage(
 						{ type: "data", data } as WebSocketMessage,
-						data instanceof ArrayBuffer ? [data] : []
+						data instanceof ArrayBuffer ? [data] : [],
 					);
 				},
 				(code, reason) => {
@@ -393,10 +656,13 @@ export function remoteTransportMethods(
 				(error) => {
 					resolve({ result: "failure", error });
 				},
-				{ proxy: await proxyFor(remote, proxy) }
+				{ proxy: await proxyFor(remote, proxy) },
 			);
 			port.onmessageerror = (ev) => {
-				console.error("Transport port messageerror (this should never happen!)", ev);
+				console.error(
+					"Transport port messageerror (this should never happen!)",
+					ev,
+				);
 			};
 			port.onmessage = ({ data }: { data: WebSocketMessage }) => {
 				if (data.type === "data") {
@@ -413,15 +679,18 @@ export function remoteTransportMethods(
 /** Answers a {@link RemoteTransport} on its own port */
 export function serveRemoteTransport(
 	port: MessagePort,
-	options: ServeTransportOptions
+	options: ServeTransportOptions,
 ): RpcHelper<TransportToController, ControllerToTransport> {
 	const rpc = new RpcHelper<TransportToController, ControllerToTransport>(
 		remoteTransportMethods(options),
 		"transport",
-		(data, transfer) => post(port, data, transfer)
+		(data, transfer) => post(port, data, transfer),
 	);
 	port.onmessageerror = (ev) => {
-		console.error("Transport port messageerror (this should never happen!)", ev);
+		console.error(
+			"Transport port messageerror (this should never happen!)",
+			ev,
+		);
 	};
 	port.onmessage = (e) => {
 		rpc.recieve(e.data);
