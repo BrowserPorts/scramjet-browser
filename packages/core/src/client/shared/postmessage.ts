@@ -8,6 +8,7 @@ import {
 	Object_getPrototypeOf,
 	String_startsWith,
 	_URL,
+	_WeakSet,
 } from "@/shared/snapshot";
 import { Arguments, dictionaryReader, idlConverter } from "@client/webidl";
 import { incumbencyMode } from "@/shared/incumbency";
@@ -21,7 +22,11 @@ import { incumbentFor, interceptDepth } from "./incumbency";
  */
 const readWindowPostMessageOptions = dictionaryReader(
 	"WindowPostMessageOptions",
-	{ targetOrigin: 'USVString = "/"' },
+	{
+		delegate: "DOMString",
+		includeUserActivation: "boolean = false",
+		targetOrigin: 'USVString = "/"',
+	},
 	{ transfer: "sequence<object> = []" },
 );
 const toTargetOrigin = idlConverter(
@@ -40,19 +45,23 @@ const toTransfer = idlConverter(
  *     postMessage(any message, optional WindowPostMessageOptions options = {});
  *
  * Only the second argument distinguishes them, and only when there are two:
- * undefined, null and any Object - a callable one included - are the
- * dictionary, and every other value is the string.
+ * undefined, null and any Object (including callable ones and `document.all`,
+ * whose `typeof` is `"undefined"`) are the dictionary, and every other value is
+ * the string.
  * https://webidl.spec.whatwg.org/#es-overloads
  */
 function resolveWindowPostMessage(args: any[]): {
 	targetOrigin: string;
 	transfer: object[];
+	includeUserActivation: boolean;
+	delegate?: string;
 } {
 	const second = args[1];
 	const dictionary =
 		args.length < 3 &&
 		(second === undefined ||
 			second === null ||
+			typeof second === "undefined" ||
 			typeof second === "object" ||
 			typeof second === "function");
 
@@ -62,6 +71,8 @@ function resolveWindowPostMessage(args: any[]): {
 		return {
 			targetOrigin: options.targetOrigin,
 			transfer: options.transfer,
+			includeUserActivation: !!options.includeUserActivation,
+			delegate: options.delegate,
 		};
 	}
 
@@ -69,7 +80,7 @@ function resolveWindowPostMessage(args: any[]): {
 	const transfer =
 		args[2] === undefined ? [] : (toTransfer(args[2]) as object[]);
 
-	return { targetOrigin, transfer };
+	return { targetOrigin, transfer, includeUserActivation: false };
 }
 
 /**
@@ -148,7 +159,17 @@ export default function (client: ScramjetClient, self: Self) {
 						sender ??= client;
 
 						const message = args[0];
-						const { targetOrigin, transfer } = resolveWindowPostMessage(args);
+						const { targetOrigin, transfer, includeUserActivation, delegate } =
+							resolveWindowPostMessage(args);
+
+						if (delegate && targetOrigin === "*") {
+							throw client.errors.domException("NotAllowedError", {
+								execute: "postMessage",
+								on: "Window",
+								detail:
+									"Capability delegation is not allowed with wildcard targetOrigin '*'.",
+							});
+						}
 
 						let target: string | null;
 						if (targetOrigin === "*") {
@@ -184,7 +205,16 @@ export default function (client: ScramjetClient, self: Self) {
 						// are all the native's. Every document here shares the proxy's
 						// real origin, so the native's own origin check is left at "/",
 						// and the page's is made by the recipient - see `event.ts`
-						native.postMessage(envelope, "/", transfer);
+						if (includeUserActivation || delegate !== undefined) {
+							native.postMessage(envelope, {
+								targetOrigin: "/",
+								transfer,
+								...(includeUserActivation ? { includeUserActivation } : {}),
+								...(delegate !== undefined ? { delegate } : {}),
+							});
+						} else {
+							native.postMessage(envelope, "/", transfer);
+						}
 					}
 				},
 			);
@@ -237,6 +267,8 @@ export default function (client: ScramjetClient, self: Self) {
 
 	client.Proxy("BroadcastChannel.prototype.postMessage", {
 		apply(ctx) {
+			// Preserve native arity TypeError when called with 0 arguments.
+			if (ctx.args.length === 0) return;
 			ctx.args[0] = {
 				[messageFields.type]: "window",
 				// TODO: need to actually look up the broadcastchannel itself in box i think
@@ -245,6 +277,20 @@ export default function (client: ScramjetClient, self: Self) {
 			};
 		},
 	});
+
+	// AudioWorkletProcessor runs in an isolated AudioWorkletGlobalScope that
+	// does not load Scramjet's runtime, so AudioWorkletNode.port messages must
+	// pass through unwrapped.
+	const workletPorts = new _WeakSet<MessagePort>();
+	if ("AudioWorkletNode" in self) {
+		client.Trap("AudioWorkletNode.prototype.port", {
+			get(ctx) {
+				const port = ctx.get() as MessagePort | null | undefined;
+				if (port) workletPorts.add(port);
+				return port;
+			},
+		});
+	}
 
 	const makeWorkerPostMessageBody = (message: any) => {
 		return {
@@ -279,6 +325,10 @@ export default function (client: ScramjetClient, self: Self) {
 				"optional (sequence<object> or StructuredSerializeOptions) = {}",
 			)
 			postMessage(message: any, transferoptions: any) {
+				if (workletPorts.has(this)) {
+					super.postMessage(message, transferoptions);
+					return;
+				}
 				super.postMessage(makeWorkerPostMessageBody(message), transferoptions);
 			}
 		},

@@ -13,12 +13,17 @@ import {
 } from "@mercuryworkshop/proxy-transports";
 import { ScramjetClient } from "@client/index";
 import {
+	ArrayBuffer_isView,
+	Math_max,
+	Number,
 	Object_setPrototypeOf,
 	Promise_then,
 	Reflect_apply,
+	String,
 	String_split,
 	TextEncoder_encode,
 	TypedArray_prototype_byteLength,
+	_Uint8Array,
 	_URL,
 } from "@/shared/snapshot";
 import {
@@ -29,7 +34,8 @@ import {
 	idlUSVString,
 } from "@client/webidl";
 import { EventHandlerSlot } from "@client/eventhandler";
-import { registrableDomain } from "@/fetch/headers";
+import { isSchemefulSameSite } from "@/shared/domain";
+import { iswindow } from "@client/entry";
 
 // https://websockets.spec.whatwg.org/#dom-websocket-connecting — named rather
 // than read off `WebSocket.CONNECTING`, which is page-writable
@@ -214,13 +220,24 @@ export function webSocketHeaders(
 	const origin = client.siteOrigin;
 	const opaque = origin === null || origin === "null";
 
-	const sameSite =
-		!opaque &&
-		registrableDomain(new _URL(origin).hostname) ===
-			registrableDomain(url.hostname);
+	const sameSite = !opaque && isSchemefulSameSite(new _URL(origin), url);
+
+	let userAgent = "";
+	try {
+		const nav = new client.native.window(self).navigator;
+		if (nav) {
+			userAgent = String(
+				iswindow
+					? new client.native.Navigator(nav).userAgent
+					: new client.native.WorkerNavigator(nav).userAgent,
+			);
+		}
+	} catch {
+		userAgent = String(self.navigator?.userAgent ?? "");
+	}
 
 	const headers: RawHeaders = [
-		["User-Agent", self.navigator.userAgent],
+		["User-Agent", userAgent],
 		["Origin", opaque ? "null" : origin],
 	];
 
@@ -320,6 +337,8 @@ export type FakeWebSocketState = {
 	 * socket the page had already closed.
 	 */
 	readyState: number;
+	/** Queued outbound bytes not yet flushed to the transport (not reset on close). */
+	bufferedAmount: number;
 	/**
 	 * `close()` ran during CONNECTING, which fails the connection. The page
 	 * has already been told so; the transport, which cannot be stopped mid
@@ -394,6 +413,7 @@ export default function (client: ScramjetClient, self: Self) {
 					binaryType: "blob",
 					barews,
 					readyState: WEBSOCKET_CONNECTING,
+					bufferedAmount: 0,
 					failed: false,
 					sentClose: null,
 					fail: () => {
@@ -571,7 +591,7 @@ export default function (client: ScramjetClient, self: Self) {
 				const ws = socketmap.get(this);
 				if (!ws) return super.bufferedAmount;
 
-				return 0;
+				return ws.bufferedAmount;
 			}
 
 			@Type("DOMString")
@@ -713,15 +733,26 @@ export default function (client: ScramjetClient, self: Self) {
 				// the transport's send is async: returning its promise handed the
 				// page a value where native returns undefined, and a failure in it
 				// became an unhandled rejection the page never asked for
-				const transmit = (payload: unknown) => {
-					Promise_then(ws.barews.send(payload as string), undefined, () => {});
+				const transmit = (payload: unknown, byteCount: number) => {
+					const release = () => {
+						ws.bufferedAmount = Math_max(0, ws.bufferedAmount - byteCount);
+					};
+					Promise_then(ws.barews.send(payload as string), release, release);
 				};
 
 				// https://webidl.spec.whatwg.org/#es-union: a BufferSource goes as
-				// itself, a Blob as its bytes, and anything else is converted to a
-				// string. The transport only knows those three, and threw at a number
+				// itself (copied synchronously so mutating or transferring never
+				// corrupts queued frames or detaches the caller's ArrayBuffer), a
+				// Blob as its bytes, and anything else as a UTF-8 string.
 				if (idlIsBufferSource(data)) {
-					ws.outgoing.push(() => transmit(data));
+					const view = ArrayBuffer_isView(data)
+						? new _Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+						: new _Uint8Array(data as ArrayBuffer);
+					const copy = new _Uint8Array(view.byteLength);
+					copy.set(view);
+					const byteCount = copy.byteLength;
+					ws.bufferedAmount += byteCount;
+					ws.outgoing.push(() => transmit(copy.buffer, byteCount));
 
 					return;
 				}
@@ -730,21 +761,26 @@ export default function (client: ScramjetClient, self: Self) {
 					// promise, so on something that is not a Blob it rejects rather
 					// than throwing, and every object would have looked like one
 					let isBlob = false;
+					let blobSize = 0;
 					try {
-						void new client.native.Blob(data).size;
+						blobSize = Number(new client.native.Blob(data).size) || 0;
 						isBlob = true;
 					} catch {
 						// not a Blob
 					}
 					if (isBlob) {
+						ws.bufferedAmount += blobSize;
 						const bytes: Promise<ArrayBuffer> = new client.native.Blob(
 							data,
 						).arrayBuffer();
 						const ready = ws.outgoing.reserve();
 						Promise_then(
 							bytes,
-							(buffer: ArrayBuffer) => ready(() => transmit(buffer)),
-							() => ready(() => {}),
+							(buffer: ArrayBuffer) => ready(() => transmit(buffer, blobSize)),
+							() =>
+								ready(() => {
+									ws.bufferedAmount = Math_max(0, ws.bufferedAmount - blobSize);
+								}),
 						);
 
 						return;
@@ -752,7 +788,9 @@ export default function (client: ScramjetClient, self: Self) {
 				}
 
 				const text = idlUSVString(data);
-				ws.outgoing.push(() => transmit(text));
+				const byteCount = utf8Length(text);
+				ws.bufferedAmount += byteCount;
+				ws.outgoing.push(() => transmit(text, byteCount));
 			}
 
 			// https://websockets.spec.whatwg.org/#dom-websocket-close

@@ -95,7 +95,12 @@ export type WebTransportStreamMessage =
 
 export type TransportToController = {
 	linkWorkerTransport: [
-		{ port: MessagePort; channelId?: string; originUrl?: string },
+		{
+			port: MessagePort;
+			channelId?: string;
+			originUrl?: string;
+			isSharedWorker?: boolean;
+		},
 	];
 	disconnectTransport: [{ channelId?: string } | undefined];
 	request: [
@@ -216,12 +221,17 @@ const listenPortMessage = (
 export class DeferredPortSink {
 	private port: MessagePort | null = null;
 	private closed = false;
+	private reattachable: boolean;
 	private failureReason: Error | null = null;
 	private queue: Array<{ data: any; transfer?: Transferable[] }> = [];
 	private helper: RpcHelper<
 		ControllerToTransport,
 		TransportToController
 	> | null = null;
+
+	constructor(options: { reattachable?: boolean } = {}) {
+		this.reattachable = !!options.reattachable;
+	}
 
 	channel(
 		_id: string,
@@ -274,6 +284,11 @@ export class DeferredPortSink {
 				console.error("onmessageerror (this should never happen!)", ev);
 			},
 			() => {
+				if (this.reattachable && !this.closed) {
+					if (this.port === port) this.port = null;
+					this.rejectPending(new Error("Worker transport port closed"));
+					return;
+				}
 				this.fail(new Error("Worker transport port closed"));
 			},
 		);
@@ -343,10 +358,13 @@ export class RemoteTransport implements ProxyTransport {
 		port: MessagePort,
 		channelId?: string,
 		originUrl?: string,
+		isSharedWorker?: boolean,
 	): Promise<undefined> {
-		await this.rpc.call("linkWorkerTransport", { port, channelId, originUrl }, [
-			port,
-		]);
+		await this.rpc.call(
+			"linkWorkerTransport",
+			{ port, channelId, originUrl, isSharedWorker },
+			[port],
+		);
 		return undefined;
 	}
 
@@ -729,6 +747,6 @@ export function serveRemoteTransport(
 		rpc.recieve(e.data);
 	};
 	port.start();
-	rpc.call("ready", undefined, []);
+	rpc.call("ready", undefined, []).catch(() => {});
 	return rpc;
 }

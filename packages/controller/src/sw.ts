@@ -12,9 +12,40 @@ addEventListener("message", (e) => {
 		typeof e.data.$sw$initRemoteTransport == "object"
 	) {
 		const { port, prefix } = e.data.$sw$initRemoteTransport;
+		if (!(port instanceof MessagePort) || typeof prefix !== "string") {
+			return;
+		}
+		const source = (e as ExtendableMessageEvent).source;
+		if (source && "url" in source && typeof source.url === "string") {
+			try {
+				if (new URL(source.url).origin !== location.origin) {
+					port.close();
+					return;
+				}
+			} catch {
+				port.close();
+				return;
+			}
+		}
+		let prefixUrl: URL;
+		try {
+			prefixUrl = new URL(prefix, location.origin);
+		} catch {
+			port.close();
+			return;
+		}
+		if (prefixUrl.origin !== location.origin) {
+			port.close();
+			return;
+		}
 
-		const pending = findTabForPath(new URL(prefix).pathname).then((tab) => {
+		const pending = findTabForPath(prefixUrl.pathname).then((tab) => {
 			if (!tab) {
+				try {
+					port.close();
+				} catch {
+					// ignore
+				}
 				console.error("No relevant controller found for transport init");
 				return;
 			}
@@ -30,7 +61,7 @@ class ControllerReference {
 	constructor(
 		public prefix: string,
 		public id: string,
-		port: MessagePort,
+		public port: MessagePort,
 		/** the window client that opened this port, which alone may replace it */
 		public owner: string | null,
 	) {
@@ -189,11 +220,36 @@ function tabIdFromPath(pathname: string): string | null {
 	return id || null;
 }
 
+function evictTab(tab: ControllerReference): void {
+	const idx = tabs.indexOf(tab);
+	if (idx !== -1) tabs.splice(idx, 1);
+	for (const cb of tab.rpc.promiseCallbacks.values()) {
+		cb.reject(new Error("Controller tab is no longer alive"));
+	}
+	tab.rpc.promiseCallbacks.clear();
+	try {
+		tab.port.close();
+	} catch {
+		// ignore
+	}
+}
+
 async function findTabForPath(
 	pathname: string,
 ): Promise<ControllerReference | undefined> {
 	const tab = tabs.find((tab) => pathname.startsWith(tab.prefix));
-	if (tab) return tab;
+	if (tab) {
+		if (tab.owner !== null) {
+			const ownerClient = await clients.get(tab.owner).catch(() => undefined);
+			if (!ownerClient) {
+				evictTab(tab);
+			} else {
+				return tab;
+			}
+		} else {
+			return tab;
+		}
+	}
 
 	await prefixesReady;
 	const id = tabIdFromPath(pathname);
@@ -255,50 +311,36 @@ export async function route(event: FetchEvent): Promise<Response> {
 			return fetch(event.request);
 		}
 		if (!tab) {
-			return new Response(
-				"Proxy controller for this page is gone; reload the proxy page.",
-				{
-					status: 503,
-					headers: {
-						"content-type": "text/plain",
-						"cross-origin-embedder-policy": "require-corp",
-						"cross-origin-resource-policy": "same-origin",
-					},
+			return new Response("Service Unavailable", {
+				status: 503,
+				headers: {
+					"content-type": "text/plain",
+					"cross-origin-embedder-policy": "require-corp",
+					"cross-origin-resource-policy": "same-origin",
 				},
-			);
+			});
 		}
 		const client = await clients.get(event.clientId);
 
 		const rawheaders: RawHeaders = [...event.request.headers];
 
 		// The body as BYTES, so the transport knows how long it is.
-		//
-		// `event.request.body` is a ReadableStream whatever the page passed --
-		// a service worker sees every body that way, even the string an XHR
-		// sent -- and a transport handed a stream cannot say how many bytes are
-		// coming. epoxy therefore framed it as `transfer-encoding: chunked` on
-		// HTTP/1.1 and with no length at all on HTTP/2, where Chromium sends
-		// `content-length` on every POST that is not an explicit
-		// `duplex: "half"` upload, third in the framing block:
-		//
-		//     Host, Connection, Content-Length, Cache-Control, sec-ch-ua, ...
-		//
-		// The fix cannot be to copy the header across: `content-length` is a
-		// forbidden header name in fetch, so the shim can never read the one
-		// the page sent. It does not have to -- reading the body gives the same
-		// number, and a transport given bytes rather than a stream frames the
-		// length itself.
-		//
-		// The cost is that an upload is no longer streamed. That is also what
-		// Chromium does for every body except a `duplex: "half"` stream, which
-		// a service worker cannot distinguish anyway.
-		//
-		// `null` stays `null`. A bodyless GET handed a zero-length buffer is
-		// not the same request -- the transport then sends a body on something
-		// that must not have one, and epoxy refuses the very first GET.
-		const requestBody = event.request.body
-			? await event.request.arrayBuffer()
-			: null;
+		// On Safari/Firefox `event.request.body` can be null even when a non-GET/HEAD
+		// request carries a body, so fall back to `arrayBuffer()` for those methods.
+		let requestBody: ArrayBuffer | null = null;
+		if (event.request.body !== null) {
+			requestBody = await event.request.arrayBuffer();
+		} else if (
+			event.request.method !== "GET" &&
+			event.request.method !== "HEAD"
+		) {
+			try {
+				const buf = await event.request.arrayBuffer();
+				if (buf.byteLength > 0) requestBody = buf;
+			} catch {
+				requestBody = null;
+			}
+		}
 
 		const response = await tab.rpc.call(
 			"request",
@@ -324,7 +366,16 @@ export async function route(event: FetchEvent): Promise<Response> {
 				: undefined,
 		);
 
-		return new Response(response.body, {
+		// Fetch Response constructor rejects 101 and requires null body on 204/205/304.
+		if (response.status === 101) {
+			return Response.error();
+		}
+		const isNullBodyStatus =
+			response.status === 204 ||
+			response.status === 205 ||
+			response.status === 304;
+
+		return new Response(isNullBodyStatus ? null : response.body, {
 			status: response.status,
 			statusText: response.statusText,
 			headers: response.headers,

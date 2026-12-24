@@ -324,6 +324,36 @@ export default function (client: ScramjetClient, self: Self) {
 			) {
 				return DROP;
 			}
+			// Check MessageEvent brand BEFORE event.type lookup so `messageerror`
+			// and custom-named EventSource events (including `event: storage`)
+			// always rewrite `origin` via `handlers.message.props` and never leak
+			// the proxy origin or collide with `handlers.storage`.
+			if (
+				typeof self.MessageEvent === "function" &&
+				client.box.instanceof(event, "MessageEvent")
+			) {
+				if (
+					event.type === "message" &&
+					Reflect_apply(handlers.message.init, event, []) === false
+				) {
+					return DROP;
+				}
+				return wrapEvent(event, handlers.message.props);
+			}
+			if (
+				typeof self.ErrorEvent === "function" &&
+				client.box.instanceof(event, "ErrorEvent") &&
+				String_startsWith(String(event.filename), client.context.prefix.href)
+			) {
+				return wrapEvent(event, {
+					filename(this: ErrorEvent) {
+						const f = String(this.filename);
+						return String_startsWith(f, client.context.prefix.href)
+							? client.unrewriteUrl(f)
+							: f;
+					},
+				});
+			}
 			// we only need to handle events dispatched from the browser
 			const type = event.type;
 			if (!Object_hasOwn(handlers, type)) return event;
@@ -652,6 +682,7 @@ export default function (client: ScramjetClient, self: Self) {
 		// and the ones scramjet dispatches through `client.dispatchEvent`
 		"CloseEvent",
 		"CookieChangeEvent",
+		"ErrorEvent",
 	];
 
 	// every one of these only looks the receiver up, in maps keyed by
@@ -724,21 +755,9 @@ export default function (client: ScramjetClient, self: Self) {
 		for (const key of drain(Object_getOwnPropertyNames(proto))) {
 			if (key === "constructor") continue;
 
-			// Accept stand-ins on every getter of the rewritten subtypes, plus the
-			// core Event getters (`target`, `currentTarget`, `srcElement`, `type`)
-			// that page-installed prototype wrappers on `MessageEvent.prototype.data`
-			// commonly invoke via `Reflect.apply(targetGetter, event, [])`.
-			const isCoreEventGetter =
-				key === "target" ||
-				key === "currentTarget" ||
-				key === "srcElement" ||
-				key === "type";
-			acceptStandIns(
-				proto,
-				key,
-				`${iface}.prototype.${key}`,
-				iface !== "Event" || isCoreEventGetter,
-			);
+			// Accept stand-ins on every getter of Event and all wrapped subtypes
+			// so Prototype.getter.call(standIn) works uniformly across Event.prototype.
+			acceptStandIns(proto, key, `${iface}.prototype.${key}`, true);
 		}
 	}
 

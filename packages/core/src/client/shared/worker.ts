@@ -1,6 +1,6 @@
 import { messageFields } from "@/runtime-identity";
 import { ScramjetClient } from "@client/index";
-import { Arguments, Constructor, Returns, Type } from "@client/webidl";
+import { Arguments, Constructor, Returns } from "@client/webidl";
 import { readWorkerOptions, readWorkletOptions } from "@client/helpers";
 import {
 	Math_random,
@@ -83,19 +83,17 @@ export default function (client: ScramjetClient, self: Self) {
 	// A shared worker is the one scoped name the page can read back from the
 	// inside: `SharedWorkerGlobalScope.name` is the string the constructor was
 	// given, so without this a site reads `https://site.example@myworker`.
+	// Like DedicatedWorkerGlobalScope, `name` can live on `self` directly in
+	// Chromium, so trap it via `client.Trap`.
 	if ("SharedWorkerGlobalScope" in self) {
-		client.Intercept(
-			class extends SharedWorkerGlobalScope {
-				@Type("DOMString")
-				get name(): string {
-					const name = super.name;
-
-					// the origin cannot contain an "@", so the first one is the
-					// separator and a name the page put an "@" in survives intact
-					return String_substring(name, String_indexOf(name, "@") + 1);
-				}
+		client.Trap("name", {
+			get(ctx) {
+				const name = ctx.get() as string;
+				if (typeof name !== "string") return name;
+				const at = String_indexOf(name, "@");
+				return at === -1 ? name : String_substring(name, at + 1);
 			},
-		);
+		});
 	}
 
 	client.Intercept(
@@ -240,23 +238,92 @@ export default function (client: ScramjetClient, self: Self) {
 					scriptURL: string,
 					options?: string | WorkerOptions,
 				) {
+					const rawUrlStr = String(scriptURL);
+					let isDataWorker = String_startsWith(
+						String_toLowerCase(rawUrlStr),
+						"data:",
+					);
+					if (!isDataWorker) {
+						try {
+							isDataWorker =
+								new _URL(rawUrlStr, client.url).protocol === "data:";
+						} catch {
+							// ignore invalid URL; native constructor rejects
+						}
+					}
+
+					let worker: SharedWorker;
 					if (typeof options === "string") {
-						return new this(
+						worker = new this(
 							client.rewriteUrl(scriptURL, { destination: "sharedworker" }),
 							scoped(options),
 						);
+					} else {
+						const init = readWorkerOptions(options);
+						worker = new this(
+							client.rewriteUrl(scriptURL, {
+								destination: "sharedworker",
+								isModule: init.type === "module",
+								credentials: credentialsOption(init.credentials),
+							}),
+							{ ...init, name: scoped(init.name!) },
+						);
 					}
 
-					const init = readWorkerOptions(options);
+					const parentTransport = client.init.transport as
+						| Partial<RemoteTransport>
+						| null
+						| undefined;
+					if (
+						!isDataWorker &&
+						typeof NativeMessageChannel === "function" &&
+						parentTransport &&
+						typeof parentTransport.linkWorkerTransport === "function"
+					) {
+						const swPort = new client.native.SharedWorker(worker).port;
+						const channel = new NativeMessageChannel();
+						parentTransport
+							.linkWorkerTransport(
+								channel.port2,
+								undefined,
+								client.url.href,
+								true,
+							)
+							.then(
+								() => {
+									try {
+										new client.native.MessagePort(swPort).postMessage(
+											{
+												[messageFields.workerBootstrap]: {
+													port: channel.port1,
+												},
+											},
+											[channel.port1],
+										);
+									} catch {
+										try {
+											NativeMessagePort_close?.call(channel.port1);
+										} catch {
+											// ignore
+										}
+									}
+								},
+								() => {
+									try {
+										NativeMessagePort_close?.call(channel.port1);
+									} catch {
+										// ignore
+									}
+									try {
+										NativeMessagePort_close?.call(channel.port2);
+									} catch {
+										// ignore
+									}
+								},
+							);
+					}
 
-					return new this(
-						client.rewriteUrl(scriptURL, {
-							destination: "sharedworker",
-							isModule: init.type === "module",
-							credentials: credentialsOption(init.credentials),
-						}),
-						{ ...init, name: scoped(init.name!) },
-					);
+					return worker;
 				}
 			},
 		);

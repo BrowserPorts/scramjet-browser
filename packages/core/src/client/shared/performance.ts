@@ -1,13 +1,25 @@
 import { ScramjetClient } from "@client/index";
 import { isOwnAsset } from "@client/nativeerror";
-import { String, String_startsWith } from "@/shared/snapshot";
-import { Arguments, Returns, Type } from "@client/webidl";
+import { rewriteBlob } from "@rewriters/url";
+import { Reflect_apply, String, String_startsWith } from "@/shared/snapshot";
+import { Arguments, Constructor, Returns, Type } from "@client/webidl";
 
-export default function (client: ScramjetClient) {
-	const visibleName = (name: string): string =>
-		String_startsWith(name, client.context.prefix.href)
-			? client.unrewriteUrl(name)
-			: name;
+export default function (client: ScramjetClient, self: Self) {
+	const proxyBlobPrefix = "blob:" + client.context.prefix.origin + "/";
+
+	const visibleName = (name: string): string => {
+		if (String_startsWith(name, client.context.prefix.href)) {
+			return client.unrewriteUrl(name);
+		}
+		if (String_startsWith(name, proxyBlobPrefix)) {
+			try {
+				return rewriteBlob(name, client.context, client.meta);
+			} catch {
+				return name;
+			}
+		}
+		return name;
+	};
 
 	const nativeName = (entry: PerformanceEntry): string =>
 		String(new client.native.PerformanceEntry(entry).name);
@@ -18,8 +30,16 @@ export default function (client: ScramjetClient) {
 	 * be corrected separately.
 	 */
 	const withVisibleName = <T>(json: T): T => {
-		const named = json as { name?: unknown };
+		const named = json as {
+			name?: unknown;
+			url?: unknown;
+			sourceURL?: unknown;
+		};
 		if (typeof named.name === "string") named.name = visibleName(named.name);
+		if (typeof named.url === "string") named.url = visibleName(named.url);
+		if (typeof named.sourceURL === "string") {
+			named.sourceURL = visibleName(named.sourceURL);
+		}
 
 		return json;
 	};
@@ -116,6 +136,68 @@ export default function (client: ScramjetClient) {
 		},
 	);
 
+	if ("LargestContentfulPaint" in self) {
+		const LCP = (self as unknown as { LargestContentfulPaint: any })
+			.LargestContentfulPaint;
+		if (LCP?.prototype) {
+			if ("url" in LCP.prototype) {
+				client.RawTrap(
+					LCP.prototype,
+					"url",
+					{
+						get(ctx) {
+							return visibleName(String(ctx.get()));
+						},
+					},
+					"LargestContentfulPaint.prototype.url",
+				);
+			}
+			if ("toJSON" in LCP.prototype) {
+				client.RawProxy(
+					LCP.prototype,
+					"toJSON",
+					{
+						apply(ctx) {
+							return ctx.return(withVisibleName(ctx.call()));
+						},
+					},
+					"LargestContentfulPaint.prototype.toJSON",
+				);
+			}
+		}
+	}
+
+	if ("PerformanceScriptTiming" in self) {
+		const PST = (self as unknown as { PerformanceScriptTiming: any })
+			.PerformanceScriptTiming;
+		if (PST?.prototype) {
+			if ("sourceURL" in PST.prototype) {
+				client.RawTrap(
+					PST.prototype,
+					"sourceURL",
+					{
+						get(ctx) {
+							return visibleName(String(ctx.get()));
+						},
+					},
+					"PerformanceScriptTiming.prototype.sourceURL",
+				);
+			}
+			if ("toJSON" in PST.prototype) {
+				client.RawProxy(
+					PST.prototype,
+					"toJSON",
+					{
+						apply(ctx) {
+							return ctx.return(withVisibleName(ctx.call()));
+						},
+					},
+					"PerformanceScriptTiming.prototype.toJSON",
+				);
+			}
+		}
+	}
+
 	// https://w3c.github.io/performance-timeline/#extensions-to-the-performance-interface
 	client.Intercept(
 		class extends Performance {
@@ -143,6 +225,37 @@ export default function (client: ScramjetClient) {
 			}
 		},
 	);
+
+	if ("PerformanceObserver" in self) {
+		client.Intercept(
+			class extends PerformanceObserver {
+				@Constructor("PerformanceObserverCallback")
+				static konstructor(callback: PerformanceObserverCallback) {
+					if (typeof callback !== "function") {
+						return new this(callback);
+					}
+					const wrapped: PerformanceObserverCallback = function (
+						this: PerformanceObserver,
+						list: PerformanceObserverEntryList,
+						observer: PerformanceObserver,
+					) {
+						const rawEntries = new client.native.PerformanceObserverEntryList(
+							list,
+						).getEntries() as PerformanceEntry[];
+						if (visible(rawEntries).length === 0) return;
+						return Reflect_apply(callback, this, [list, observer]);
+					};
+					return new this(wrapped);
+				}
+
+				@Arguments()
+				@Returns("sequence<PerformanceEntry>")
+				takeRecords(): PerformanceEntry[] {
+					return visible(super.takeRecords());
+				}
+			},
+		);
+	}
 
 	client.Intercept(
 		class extends PerformanceObserverEntryList {

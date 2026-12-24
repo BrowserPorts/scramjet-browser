@@ -717,14 +717,17 @@ export class Controller {
 				port: workerPort,
 				channelId: childId,
 				originUrl: workerOriginUrl,
+				isSharedWorker,
 			}) => {
 				const child = this.attachTransportPort(
 					workerPort,
 					true,
-					childId,
+					isSharedWorker ? undefined : childId,
 					workerOriginUrl ?? channel.originUrl,
 				);
-				if (child && childId) {
+				// Never bind a SharedWorker transport channel as a tab child so
+				// closing one connected tab does not tear down another tab's worker.
+				if (child && childId && !isSharedWorker) {
 					channel.children.add(childId);
 				}
 			},
@@ -1376,9 +1379,9 @@ export class Frame {
 						const isDataWorker = ${JSON.stringify(meta.origin.protocol === "data:")};
 
 						let transport = null;
-						if (!isDataWorker && "DedicatedWorkerGlobalScope" in self && typeof DeferredPortSink === "function" && typeof RemoteTransport === "function") {
-							const sink = new DeferredPortSink();
-							transport = new RemoteTransport(sink, {
+						const createWorkerTransport = (reattachable) => {
+							const sink = new DeferredPortSink({ reattachable });
+							const rt = new RemoteTransport(sink, {
 								cookies: {
 									apply(update) {
 										if (typeof update.snapshot === "string") {
@@ -1391,7 +1394,7 @@ export class Frame {
 												const entry = update.cookies[i];
 												if (entry && typeof entry.url === "string" && typeof entry.cookie === "string") {
 													try {
-														cookieJar.setCookies(entry.cookie, new NativeURL(entry.url));
+														cookieJar.setCookies(entry.cookie, new NativeURL(entry.url), false);
 													} catch {}
 												}
 											}
@@ -1402,7 +1405,13 @@ export class Frame {
 									},
 								},
 							});
-							const bootstrapField = ${JSON.stringify(messageFields.workerBootstrap)};
+							return { sink, rt };
+						};
+						const bootstrapField = ${JSON.stringify(messageFields.workerBootstrap)};
+						if (!isDataWorker && "DedicatedWorkerGlobalScope" in self && typeof DeferredPortSink === "function" && typeof RemoteTransport === "function") {
+							const created = createWorkerTransport(false);
+							const sink = created.sink;
+							transport = created.rt;
 							const onBootstrap = (ev) => {
 								if (!ev || !ev.isTrusted) return;
 								let data;
@@ -1427,6 +1436,40 @@ export class Frame {
 								}
 							};
 							apply(addListener, self, ["message", onBootstrap, true]);
+						} else if (!isDataWorker && "SharedWorkerGlobalScope" in self && typeof DeferredPortSink === "function" && typeof RemoteTransport === "function") {
+							const created = createWorkerTransport(true);
+							const sink = created.sink;
+							transport = created.rt;
+							const getEventPorts = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "ports").get;
+							const onConnectBootstrap = (ev) => {
+								if (!ev || !ev.isTrusted) return;
+								let ports;
+								try { ports = apply(getEventPorts, ev, []); } catch { return; }
+								const clientPort = ports && ports[0];
+								if (!isPort(clientPort)) return;
+								// Strip the bootstrap message on every incoming connection without
+								// calling port.start() so the worker's own onmessage/start() ordering
+								// stays completely unaltered.
+								const onPortBootstrap = (mev) => {
+									if (!mev || !mev.isTrusted) return;
+									let data;
+									try { data = apply(getEventData, mev, []); } catch { return; }
+									if (
+										!data ||
+										typeof data !== "object" ||
+										!apply(hasOwn, data, [bootstrapField])
+									) return;
+									const payload = data[bootstrapField];
+									if (!payload || typeof payload !== "object") return;
+									apply(stopImmediate, mev, []);
+									apply(removeListener, clientPort, ["message", onPortBootstrap, true]);
+									if (apply(hasOwn, payload, ["port"]) && isPort(payload.port)) {
+										sink.attach(payload.port);
+									}
+								};
+								apply(addListener, clientPort, ["message", onPortBootstrap, true]);
+							};
+							apply(addListener, self, ["connect", onConnectBootstrap, true]);
 						}
 
 						const context = {

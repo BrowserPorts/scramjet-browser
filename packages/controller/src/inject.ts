@@ -94,8 +94,11 @@ function originOfUrl(url: string | undefined): string | null {
  * realm as the page that opened it does.
  */
 function controllerFrameAbove(win: Window): Frame | undefined {
-	// This window has not been hooked yet, so its own accessor is the browser's
-	const read = Object.getOwnPropertyDescriptor(win, "frameElement")?.get;
+	// This window has not been hooked yet, so its own accessor is the browser's.
+	// Firefox/Safari define `frameElement` on `Window.prototype` rather than as an own property.
+	const read =
+		Object.getOwnPropertyDescriptor(win, "frameElement")?.get ??
+		Object.getOwnPropertyDescriptor(Window.prototype, "frameElement")?.get;
 	if (typeof read !== "function") return undefined;
 	let current: Window = win;
 	for (let depth = 0; depth < 64; depth++) {
@@ -351,12 +354,18 @@ class ExecutionContextWrapper {
 		inherited?.dependents.add(this);
 		const onPageHide = (event: PageTransitionEvent) => {
 			if (!event.isTrusted) return;
-			// an inherited context that hides without its parent is gone for good;
-			// keep the transport open in case Chromium reuses this Window (e.g. an
-			// already-hooked initial about:blank frame navigating to its target URL).
-			// WebTransport sessions and child workers close on pagehide independently,
-			// and the controller cleans up the channel when the port closes.
-			if (!event.persisted) inherited?.dependents.delete(this);
+			// An inherited context (such as an initial about:blank frame) may have
+			// its Window reused on navigation, so keep its transport open; a regular
+			// non-inherited document being discarded (`!persisted`) disconnects
+			// explicitly so Firefox/Safari (which lack MessagePort `close` events)
+			// still release controller channels promptly.
+			if (!event.persisted) {
+				if (inherited) {
+					inherited.dependents.delete(this);
+				} else {
+					this.transport.disconnect();
+				}
+			}
 			this.setHidden(true);
 		};
 		const onPageShow = (event: PageTransitionEvent) => {

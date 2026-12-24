@@ -45,9 +45,11 @@ export type FakeWebTransportState = {
 	draining: Promise<void>;
 	reliability: "pending" | "reliable-only" | "supports-unreliable";
 	congestionControl: "default" | "throughput" | "low-latency";
+	protocol: string;
 	datagrams: unknown;
 	incomingBidirectionalStreams: ReadableStream<unknown>;
 	incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
+	getStats: () => Promise<Record<string, unknown>>;
 	createBidirectionalStream: (options?: { sendOrder?: number }) => Promise<{
 		readable: ReadableStream<Uint8Array>;
 		writable: WritableStream<Uint8Array>;
@@ -594,14 +596,35 @@ export default function (client: ScramjetClient, self: Self) {
 					{ resolve: () => void; reject: (err: Error) => void }
 				>();
 
-				// Bounded incoming datagram buffer (drop oldest on overflow per W3C WebTransport spec)
-				const dgramQueue: Uint8Array[] = [];
+				// Bounded incoming datagram buffer (drop oldest on overflow per W3C WebTransport spec).
+				// Indexed directly without calling Array.prototype.{push,shift}.
+				let dgramQueue: Uint8Array[] = [];
+				let dgramHead = 0;
 				let dgramController: ReadableStreamDefaultController<Uint8Array> | null =
 					null;
 				let dgramWant = 0;
+				const enqueueDgram = (bytes: Uint8Array) => {
+					const active = dgramQueue.length - dgramHead;
+					if (active >= incomingHighWaterMark) {
+						dgramHead++;
+					}
+					dgramQueue[dgramQueue.length] = bytes;
+					if (dgramHead > 64 && dgramHead * 2 >= dgramQueue.length) {
+						const compacted: Uint8Array[] = [];
+						for (let i = dgramHead; i < dgramQueue.length; i++) {
+							compacted[compacted.length] = dgramQueue[i];
+						}
+						dgramQueue = compacted;
+						dgramHead = 0;
+					}
+				};
 				const flushDatagrams = () => {
-					while (dgramController && dgramWant > 0 && dgramQueue.length > 0) {
-						const next = dgramQueue.shift()!;
+					while (
+						dgramController &&
+						dgramWant > 0 &&
+						dgramHead < dgramQueue.length
+					) {
+						const next = dgramQueue[dgramHead++];
 						dgramWant--;
 						try {
 							dgramController.enqueue(next);
@@ -609,6 +632,10 @@ export default function (client: ScramjetClient, self: Self) {
 							dgramWant = 0;
 							break;
 						}
+					}
+					if (dgramHead > 0 && dgramHead === dgramQueue.length) {
+						dgramQueue = [];
+						dgramHead = 0;
 					}
 				};
 				const dgramReadable = new RealmReadableStream<Uint8Array>({
@@ -620,7 +647,8 @@ export default function (client: ScramjetClient, self: Self) {
 						flushDatagrams();
 					},
 					cancel() {
-						dgramQueue.length = 0;
+						dgramQueue = [];
+						dgramHead = 0;
 						dgramWant = 0;
 						dgramController = null;
 					},
@@ -734,7 +762,8 @@ export default function (client: ScramjetClient, self: Self) {
 					for (let i = 0; i < teardowns.length; i++) {
 						teardowns[i](err);
 					}
-					dgramQueue.length = 0;
+					dgramQueue = [];
+					dgramHead = 0;
 					try {
 						if (isError) dgramController?.error(err);
 						else dgramController?.close();
@@ -770,9 +799,28 @@ export default function (client: ScramjetClient, self: Self) {
 					draining,
 					reliability: "pending",
 					congestionControl: congestionRaw,
+					protocol: "",
 					datagrams,
 					incomingBidirectionalStreams,
 					incomingUnidirectionalStreams,
+					getStats: () =>
+						RealmPromise.resolve({
+							bytesSent: 0,
+							packetsSent: 0,
+							bytesLost: 0,
+							packetsLost: 0,
+							bytesReceived: 0,
+							packetsReceived: 0,
+							smoothedRtt: 0,
+							rttVariation: 0,
+							minRtt: 0,
+							datagrams: {
+								droppedIncoming: 0,
+								expiredIncoming: 0,
+								expiredOutgoing: 0,
+								lostOutgoing: 0,
+							},
+						}),
 					createBidirectionalStream: async (options) => {
 						await ready;
 						if (isClosed || !sessionPort) {
@@ -914,10 +962,7 @@ export default function (client: ScramjetClient, self: Self) {
 							if (!msg || typeof msg !== "object") return;
 							if (msg.type === "datagram") {
 								const bytes = toRealmBytes(msg.data);
-								if (dgramQueue.length >= incomingHighWaterMark) {
-									dgramQueue.shift();
-								}
-								dgramQueue.push(bytes);
+								enqueueDgram(bytes);
 								flushDatagrams();
 							} else if (msg.type === "streamOpened") {
 								const p = pendingOpens.get(msg.id);
@@ -983,6 +1028,7 @@ export default function (client: ScramjetClient, self: Self) {
 		"draining",
 		"reliability",
 		"congestionControl",
+		"protocol",
 		"datagrams",
 		"incomingBidirectionalStreams",
 		"incomingUnidirectionalStreams",
@@ -1000,6 +1046,33 @@ export default function (client: ScramjetClient, self: Self) {
 				},
 			},
 			`WebTransport.prototype.${prop}`,
+		);
+	}
+
+	if ("supportsReliableOnly" in WebTransportCtor) {
+		client.RawTrap(
+			WebTransportCtor,
+			"supportsReliableOnly",
+			{
+				get() {
+					return false;
+				},
+			},
+			"WebTransport.supportsReliableOnly",
+		);
+	}
+
+	if ("getStats" in WebTransport_prototype) {
+		client.RawProxy(
+			WebTransport_prototype,
+			"getStats",
+			{
+				apply(ctx) {
+					// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
+					return ctx.return(assertWt(ctx.this).getStats());
+				},
+			},
+			"WebTransport.prototype.getStats",
 		);
 	}
 
