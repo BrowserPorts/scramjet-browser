@@ -143,6 +143,35 @@ function parseExtensions(payload: Uint8Array): Map<number, Uint8Array> {
 	return exts;
 }
 
+/** Truncates a string to at most `maxBytes` of valid UTF-8 (never splitting a multi-byte sequence). */
+function truncateUtf8Bytes(input: string, maxBytes: number): Uint8Array {
+	const encoded = textEncoder.encode(input);
+	if (encoded.byteLength <= maxBytes) return encoded;
+	let end = maxBytes;
+	// Back off any UTF-8 continuation bytes (10xxxxxx) and the incomplete leading byte
+	while (end > 0 && (encoded[end]! & 0xc0) === 0x80) {
+		end--;
+	}
+	// If `end` lands on a multi-byte start byte whose sequence was cut off, drop that start byte too
+	if (end > 0) {
+		const b = encoded[end - 1]!;
+		const expectedLen =
+			(b & 0x80) === 0
+				? 1
+				: (b & 0xe0) === 0xc0
+					? 2
+					: (b & 0xf0) === 0xe0
+						? 3
+						: (b & 0xf8) === 0xf0
+							? 4
+							: 1;
+		if (end - 1 + expectedLen > maxBytes) {
+			end--;
+		}
+	}
+	return encoded.subarray(0, end);
+}
+
 function encodeWtProxyOpenFrame(
 	url: string,
 	certHashes: Uint8Array[],
@@ -157,7 +186,14 @@ function encodeWtProxyOpenFrame(
 		);
 	}
 	const hashTailLen = certHashes.length > 0 ? 1 + certHashes.length * 33 : 0;
-	const payload = new Uint8Array(2 + urlBytes.byteLength + hashTailLen);
+	const payloadLen = 2 + urlBytes.byteLength + hashTailLen;
+	// wisp-rust caps the full control frame body ([type:1][payload]) at MAX_CONTROL_FRAME_BYTES (65536)
+	if (1 + payloadLen > MAX_CONTROL_FRAME_BYTES) {
+		throw new RangeError(
+			`WT_PROXY_OPEN frame exceeds maximum control frame size (${MAX_CONTROL_FRAME_BYTES} bytes)`,
+		);
+	}
+	const payload = new Uint8Array(payloadLen);
 	const view = new DataView(payload.buffer);
 	view.setUint16(0, urlBytes.byteLength, true);
 	payload.set(urlBytes, 2);
@@ -178,9 +214,7 @@ function encodeWtProxyCloseFrame(
 	code: number,
 	reason: string,
 ): Uint8Array {
-	const rawReason = textEncoder.encode(reason);
-	const reasonBytes =
-		rawReason.byteLength > 1024 ? rawReason.subarray(0, 1024) : rawReason;
+	const reasonBytes = truncateUtf8Bytes(reason, 1024);
 	const payload = new Uint8Array(10 + reasonBytes.byteLength);
 	const view = new DataView(payload.buffer);
 	view.setUint32(0, sessionId >>> 0, true);
@@ -341,6 +375,13 @@ class RelayRetiredError extends Error {
 	}
 }
 
+class RelayClosedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "RelayClosedError";
+	}
+}
+
 function makeStreamAbortError(code: number, reason: string): Error {
 	const WebTransportErrorCtor = (
 		globalThis as { WebTransportError?: new (msg: string, opts?: any) => Error }
@@ -375,7 +416,8 @@ type PendingOpen = {
 type ParkedEvent =
 	| { kind: "datagram"; data: Uint8Array }
 	| { kind: "bidi"; stream: WebTransportBidiPair }
-	| { kind: "uni"; stream: ReadableStream<Uint8Array> };
+	| { kind: "uni"; stream: ReadableStream<Uint8Array> }
+	| { kind: "close"; code: number; reason: string };
 
 /**
  * Single pooled native WebTransport connection to a `wisp-rust` WebTransport relay.
@@ -421,17 +463,18 @@ class WispWtRelayConnection {
 		return !this.#closed && !this.#quarantined;
 	}
 
-	#ensureReady(): Promise<void> {
-		if (this.#closed) return Promise.reject(new Error("wisp-wt relay closed"));
+	#ensureReady(handshakeTimeoutMs: number): Promise<void> {
+		if (this.#closed)
+			return Promise.reject(new RelayClosedError("wisp-wt relay closed"));
 		if (this.#readyPromise) return this.#readyPromise;
-		this.#readyPromise = this.#connect();
+		this.#readyPromise = this.#connect(handshakeTimeoutMs);
 		this.#readyPromise.catch(() => {
 			this.#teardown("wisp-wt relay handshake failed");
 		});
 		return this.#readyPromise;
 	}
 
-	async #connect(): Promise<void> {
+	async #connect(handshakeTimeoutMs: number): Promise<void> {
 		const NativeWT = (globalThis as { WebTransport?: any }).WebTransport;
 		if (typeof NativeWT !== "function") {
 			throw new Error("Browser WebTransport API is unavailable");
@@ -449,59 +492,91 @@ class WispWtRelayConnection {
 			? new NativeWT(this.#relayUrl, wtOpts)
 			: new NativeWT(this.#relayUrl);
 		this.#wt = wt;
-		await wt.ready;
-		if (this.#closed) {
-			wt.close();
-			throw new Error("wisp-wt relay closed before ready");
-		}
-
-		// Open control bidi stream (first bidi stream per wisp-wt wire spec)
-		const controlBidi = await wt.createBidirectionalStream({
-			sendOrder: CONTROL_SEND_ORDER,
+		let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+		const handshakeTimeout = new Promise<never>((_, reject) => {
+			handshakeTimer = setTimeout(() => {
+				try {
+					wt.close();
+				} catch {
+					// ignore
+				}
+				reject(
+					new Error(
+						`wisp-wt relay handshake timed out after ${handshakeTimeoutMs}ms`,
+					),
+				);
+			}, handshakeTimeoutMs);
 		});
-		const controlWriter = controlBidi.writable.getWriter();
-		this.#controlWriter = controlWriter;
-		this.#dgramWriter = wt.datagrams.writable.getWriter();
 
-		// Send client INFO advertising WEBTRANSPORT_PROXY caps 0x07
-		await controlWriter.write(encodeClientInfoFrame());
-
-		// Read server INFO + READY on control stream
 		const acc = new FrameAccumulator();
-		const reader = controlBidi.readable.getReader();
-		let sawInfo = false;
-		let sawReady = false;
-		while (!sawReady) {
-			const { value, done } = await reader.read();
-			if (done)
-				throw new Error("wisp-wt control stream closed during handshake");
-			acc.push(value instanceof Uint8Array ? value : new Uint8Array(value));
-			let frame = acc.next();
-			while (frame) {
-				if (frame.frameType === FRAME_INFO) {
-					const exts = parseExtensions(frame.payload);
-					const wtExt = exts.get(EXT_WEBTRANSPORT_PROXY);
-					if (!wtExt) {
+		let reader: ReadableStreamDefaultReader<Uint8Array>;
+		try {
+			await Promise.race([wt.ready, handshakeTimeout]);
+			if (this.#closed) {
+				wt.close();
+				throw new RelayClosedError("wisp-wt relay closed before ready");
+			}
+
+			// Open control bidi stream (first bidi stream per wisp-wt wire spec)
+			const controlBidi = await Promise.race([
+				wt.createBidirectionalStream({
+					sendOrder: CONTROL_SEND_ORDER,
+				}),
+				handshakeTimeout,
+			]);
+			const controlWriter = controlBidi.writable.getWriter();
+			this.#controlWriter = controlWriter;
+			this.#dgramWriter = wt.datagrams.writable.getWriter();
+
+			// Send client INFO advertising WEBTRANSPORT_PROXY caps 0x07
+			await Promise.race([
+				controlWriter.write(encodeClientInfoFrame()),
+				handshakeTimeout,
+			]);
+
+			// Read server INFO + READY on control stream
+			reader = controlBidi.readable.getReader();
+			let sawInfo = false;
+			let sawReady = false;
+			while (!sawReady) {
+				const { value, done } = await Promise.race([
+					reader.read(),
+					handshakeTimeout,
+				]);
+				if (done)
+					throw new Error("wisp-wt control stream closed during handshake");
+				acc.push(value instanceof Uint8Array ? value : new Uint8Array(value));
+				let frame = acc.next();
+				while (frame) {
+					if (frame.frameType === FRAME_INFO) {
+						const exts = parseExtensions(frame.payload);
+						const wtExt = exts.get(EXT_WEBTRANSPORT_PROXY);
+						if (!wtExt) {
+							throw new Error(
+								"wisp-rust server does not advertise WEBTRANSPORT_PROXY extension",
+							);
+						}
+						if (wtExt.byteLength >= 4) {
+							this.#serverCaps = new DataView(
+								wtExt.buffer,
+								wtExt.byteOffset,
+								wtExt.byteLength,
+							).getUint32(0, true);
+						}
+						sawInfo = true;
+					} else if (frame.frameType === FRAME_READY) {
+						if (!sawInfo) throw new Error("wisp-wt READY received before INFO");
+						sawReady = true;
+					} else if (frame.frameType === FRAME_CLOSE) {
 						throw new Error(
-							"wisp-rust server does not advertise WEBTRANSPORT_PROXY extension",
+							"wisp-wt server closed connection during handshake",
 						);
 					}
-					if (wtExt.byteLength >= 4) {
-						this.#serverCaps = new DataView(
-							wtExt.buffer,
-							wtExt.byteOffset,
-							wtExt.byteLength,
-						).getUint32(0, true);
-					}
-					sawInfo = true;
-				} else if (frame.frameType === FRAME_READY) {
-					if (!sawInfo) throw new Error("wisp-wt READY received before INFO");
-					sawReady = true;
-				} else if (frame.frameType === FRAME_CLOSE) {
-					throw new Error("wisp-wt server closed connection during handshake");
+					frame = acc.next();
 				}
-				frame = acc.next();
 			}
+		} finally {
+			if (handshakeTimer) clearTimeout(handshakeTimer);
 		}
 
 		// Start background pumps for control frames, datagrams, uni streams, and bidi streams
@@ -567,6 +642,14 @@ class WispWtRelayConnection {
 				this.#dropParked(parsed.sessionId);
 				cb.onClosed(parsed.code, parsed.reason, false);
 				this.#scheduleIdleIfEmpty();
+			} else {
+				// Server uni streams can race WT_PROXY_OPENED; park early close so
+				// session registration replays it instead of stranding `wt.closed`.
+				this.#parkEvent(parsed.sessionId, {
+					kind: "close",
+					code: parsed.code,
+					reason: parsed.reason,
+				});
 			}
 		} else if (frameType === FRAME_CLOSE) {
 			this.#teardown("wisp-wt server closed relay");
@@ -622,7 +705,12 @@ class WispWtRelayConnection {
 			entry = { items: [], timer };
 			this.#parked.set(sessionId, entry);
 		}
-		if (entry.items.length < MAX_PARKED_ITEMS_PER_SESSION) {
+		// Always preserve a terminal close notification even if the datagram/stream
+		// park buffer reached its cap.
+		if (
+			ev.kind === "close" ||
+			entry.items.length < MAX_PARKED_ITEMS_PER_SESSION
+		) {
 			entry.items.push(ev);
 		} else if (ev.kind === "bidi") {
 			void ev.stream.readable.cancel().catch(() => {});
@@ -641,6 +729,12 @@ class WispWtRelayConnection {
 			if (item.kind === "datagram") cb.onDatagram(item.data);
 			else if (item.kind === "bidi") cb.onIncomingBidi(item.stream);
 			else if (item.kind === "uni") cb.onIncomingUni(item.stream);
+			else if (item.kind === "close") {
+				this.#sessions.delete(sessionId);
+				cb.onClosed(item.code, item.reason, false);
+				this.#scheduleIdleIfEmpty();
+				break;
+			}
 		}
 	}
 
@@ -789,14 +883,19 @@ class WispWtRelayConnection {
 		openTimeoutMs: number,
 	): Promise<WebTransportProxySession> {
 		this.#cancelIdle();
-		await this.#ensureReady();
-		if (
-			certHashes.length > 0 &&
-			(this.#serverCaps & WT_PROXY_CAP_CERT_HASHES) === 0
-		) {
-			throw new Error(
-				"wisp-rust relay does not support serverCertificateHashes pinning",
-			);
+		try {
+			await this.#ensureReady(openTimeoutMs);
+			if (
+				certHashes.length > 0 &&
+				(this.#serverCaps & WT_PROXY_CAP_CERT_HASHES) === 0
+			) {
+				throw new Error(
+					"wisp-rust relay does not support serverCertificateHashes pinning",
+				);
+			}
+		} catch (err) {
+			this.#scheduleIdleIfEmpty();
+			throw err;
 		}
 
 		// Serialize WT_PROXY_OPEN per relay connection (WT_PROXY_OPENED has no request ID)
@@ -810,8 +909,11 @@ class WispWtRelayConnection {
 		let sessionId: number;
 		let maxDatagramSize: number;
 		try {
-			if (this.#closed || this.#quarantined || !this.#controlWriter) {
-				throw new RelayRetiredError("wisp-wt relay retired or closed");
+			if (this.#closed || !this.#controlWriter) {
+				throw new RelayClosedError("wisp-wt relay closed");
+			}
+			if (this.#quarantined) {
+				throw new RelayRetiredError("wisp-wt relay retired after timeout");
 			}
 			// Encode before arming the timer so invalid URLs or >16 cert hashes fail
 			// immediately without leaving a stray timer to quarantine a healthy relay.
@@ -990,18 +1092,19 @@ class WispWtRelayConnection {
 function pumpUpstreamReadableToPort(
 	readable: ReadableStream<Uint8Array>,
 	readPort: MessagePort,
-	trackPort: (port: MessagePort) => () => void,
+	trackPump: (port: MessagePort, cancel: () => void) => () => void,
 ): void {
-	const untrack = trackPort(readPort);
 	const reader = readable.getReader();
 	let creditBytes = 0;
 	let closed = false;
 	let wake: (() => void) | null = null;
+	let untrack: (() => void) | null = null;
 
 	const finish = () => {
 		if (closed) return;
 		closed = true;
-		untrack();
+		untrack?.();
+		untrack = null;
 		wake?.();
 		wake = null;
 		readPort.onmessage = null;
@@ -1011,6 +1114,13 @@ function pumpUpstreamReadableToPort(
 			// ignore
 		}
 	};
+
+	untrack = trackPump(readPort, () => {
+		finish();
+		void reader
+			.cancel(makeStreamAbortError(0, "session closed"))
+			.catch(() => {});
+	});
 
 	readPort.onmessage = (ev) => {
 		if (closed) return;
@@ -1089,17 +1199,18 @@ function pumpUpstreamReadableToPort(
 function pumpPortToUpstreamWritable(
 	writePort: MessagePort,
 	writable: WritableStream<Uint8Array>,
-	trackPort: (port: MessagePort) => () => void,
+	trackPump: (port: MessagePort, cancel: () => void) => () => void,
 ): void {
-	const untrack = trackPort(writePort);
 	const writer = writable.getWriter();
 	let closed = false;
 	let writeChain: Promise<void> = Promise.resolve();
+	let untrack: (() => void) | null = null;
 
 	const finish = (notifyErr?: unknown) => {
 		if (closed) return;
 		closed = true;
-		untrack();
+		untrack?.();
+		untrack = null;
 		if (notifyErr !== undefined) {
 			const code =
 				notifyErr &&
@@ -1127,6 +1238,13 @@ function pumpPortToUpstreamWritable(
 			// ignore
 		}
 	};
+
+	untrack = trackPump(writePort, () => {
+		finish();
+		void writer
+			.abort(makeStreamAbortError(0, "session closed"))
+			.catch(() => {});
+	});
 
 	void writer.closed.catch((err) => finish(err));
 
@@ -1183,8 +1301,27 @@ function pumpPortToUpstreamWritable(
  * per target origin so a blackholed origin cannot stall another) and bridges sessions
  * onto per-session `MessagePort`s.
  */
+function certHashesEqual(
+	a: Uint8Array[] | undefined,
+	b: Uint8Array[] | undefined,
+): boolean {
+	const lenA = a?.length ?? 0;
+	const lenB = b?.length ?? 0;
+	if (lenA !== lenB) return false;
+	for (let i = 0; i < lenA; i++) {
+		const ha = a![i]!;
+		const hb = b![i]!;
+		if (ha.byteLength !== hb.byteLength) return false;
+		for (let j = 0; j < ha.byteLength; j++) {
+			if (ha[j] !== hb[j]) return false;
+		}
+	}
+	return true;
+}
+
 export class WebTransportProxyManager {
 	#config: ControllerWebTransportConfig;
+	#generation = 0;
 	readonly #relays = new Map<string, WispWtRelayConnection>();
 	readonly #allRelays = new Set<WispWtRelayConnection>();
 	readonly #activeSessionClosers = new Map<object, Set<() => void>>();
@@ -1195,8 +1332,12 @@ export class WebTransportProxyManager {
 
 	setConfig(config: ControllerWebTransportConfig): void {
 		const prevUrl = this.#config.wispWtUrl;
+		const prevHashes = this.#config.relayCertificateHashes;
 		this.#config = config;
-		if (prevUrl !== config.wispWtUrl) {
+		if (
+			prevUrl !== config.wispWtUrl ||
+			!certHashesEqual(prevHashes, config.relayCertificateHashes)
+		) {
 			this.closeAll();
 		}
 	}
@@ -1211,6 +1352,7 @@ export class WebTransportProxyManager {
 	}
 
 	closeAll(): void {
+		this.#generation++;
 		for (const owner of Array.from(this.#activeSessionClosers.keys())) {
 			this.closeOwnerSessions(owner);
 		}
@@ -1289,13 +1431,14 @@ export class WebTransportProxyManager {
 			};
 		}
 
+		const openGeneration = this.#generation;
 		let closed = false;
 		let portGone = false;
-		const trackedPorts = new Set<MessagePort>();
-		const trackPort = (p: MessagePort) => {
-			trackedPorts.add(p);
+		const trackedPumps = new Map<MessagePort, () => void>();
+		const trackPort = (p: MessagePort, cancel: () => void) => {
+			trackedPumps.set(p, cancel);
 			return () => {
-				trackedPorts.delete(p);
+				trackedPumps.delete(p);
 			};
 		};
 		let session: WebTransportProxySession | null = null;
@@ -1324,15 +1467,15 @@ export class WebTransportProxyManager {
 			} catch {
 				// ignore
 			}
-			for (const p of trackedPorts) {
+			for (const [p, cancelPump] of Array.from(trackedPumps.entries())) {
+				trackedPumps.delete(p);
 				try {
-					p.onmessage = null;
-					p.close();
+					cancelPump();
 				} catch {
 					// ignore
 				}
 			}
-			trackedPorts.clear();
+			trackedPumps.clear();
 		};
 
 		const closeDueToClientGone = () => {
@@ -1434,25 +1577,41 @@ export class WebTransportProxyManager {
 			if (wispWtUrl) {
 				// Partition pool per target origin so one slow/blackholed origin never stalls another
 				const partitionKey = `${wispWtUrl}\0${targetUrl.origin}`;
-				const openOnRelay = () =>
-					this.#getRelay(partitionKey, wispWtUrl).openSession(
+				const openOnRelay = () => {
+					if (openGeneration !== this.#generation || portGone || closed) {
+						throw new RelayClosedError("WebTransport manager shut down");
+					}
+					return this.#getRelay(partitionKey, wispWtUrl).openSession(
 						openArgs.url,
 						openArgs.serverCertificateHashes ?? [],
 						callbacks,
 						this.#config.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS,
 					);
+				};
 				try {
 					try {
 						session = await openOnRelay();
 					} catch (relayErr) {
-						if (relayErr instanceof RelayRetiredError) {
+						if (
+							relayErr instanceof RelayRetiredError &&
+							openGeneration === this.#generation &&
+							!portGone &&
+							!closed
+						) {
 							session = await openOnRelay();
 						} else {
 							throw relayErr;
 						}
 					}
 				} catch (wtErr) {
-					if (!customOpen) throw wtErr;
+					if (
+						!customOpen ||
+						openGeneration !== this.#generation ||
+						portGone ||
+						closed
+					) {
+						throw wtErr;
+					}
 					session = await customOpen(openArgs, callbacks);
 				}
 			} else if (customOpen) {
@@ -1486,7 +1645,7 @@ export class WebTransportProxyManager {
 			};
 		}
 
-		if (portGone || closed) {
+		if (portGone || openGeneration !== this.#generation) {
 			session.close(0, "");
 			removeOwnerCloser?.();
 			removeOwnerCloser = null;
@@ -1498,6 +1657,17 @@ export class WebTransportProxyManager {
 			return {
 				result: "failure",
 				error: "Client closed before WebTransport session opened",
+			};
+		}
+
+		// If an early parked upstream WT_PROXY_CLOSE already ran teardown, port already
+		// holds the queued `{ type: "close" }` message; return success so the client
+		// resolves `ready` and immediately observes the clean close in order.
+		if (closed) {
+			return {
+				result: "success",
+				maxDatagramSize: session.maxDatagramSize,
+				reliability: session.reliability ?? "supports-unreliable",
 			};
 		}
 

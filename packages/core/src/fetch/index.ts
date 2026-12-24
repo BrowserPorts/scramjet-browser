@@ -16,6 +16,8 @@ import { Tap, TapInstance } from "@/Tap";
 import { doHandleFetch } from "./fetch";
 import { _URL } from "@/shared/snapshot";
 
+export { registrableDomain } from "./headers";
+
 export interface ScramjetFetchRequest {
 	rawUrl: URL;
 	rawReferrer: string | null;
@@ -111,7 +113,7 @@ export type FetchHandlerInit = {
 
 	sendSetCookie: (
 		cookies: CookieSyncEntry[],
-		options?: CookieSyncOptions
+		options?: CookieSyncOptions,
 	) => Promise<void>;
 	fetchDataUrl(dataUrl: string, init: SchemeFetchInit): Promise<BareResponse>;
 	fetchBlobUrl(blobUrl: string, init: SchemeFetchInit): Promise<BareResponse>;
@@ -143,15 +145,15 @@ export class ScramjetFetchHandler extends EventTarget {
 
 	public fetchDataUrl: (
 		dataUrl: string,
-		init: SchemeFetchInit
+		init: SchemeFetchInit,
 	) => Promise<Response>;
 	public fetchBlobUrl: (
 		blobUrl: string,
-		init: SchemeFetchInit
+		init: SchemeFetchInit,
 	) => Promise<Response>;
 	public sendSetCookie: (
 		cookies: CookieSyncEntry[],
-		options?: CookieSyncOptions
+		options?: CookieSyncOptions,
 	) => Promise<void>;
 
 	constructor(init: FetchHandlerInit) {
@@ -175,7 +177,7 @@ export class ScramjetFetchHandler extends EventTarget {
 	}
 
 	async handleFetch(
-		request: ScramjetFetchRequest
+		request: ScramjetFetchRequest,
 	): Promise<ScramjetFetchResponse> {
 		return doHandleFetch(this, request);
 	}

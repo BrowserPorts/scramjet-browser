@@ -88,7 +88,28 @@ function transferableCopy(bytes: Uint8Array): {
 function clampCloseReason(reason: string): string {
 	const encoded = TextEncoder_encode(reason);
 	if (encoded.byteLength <= MAX_CLOSE_REASON_BYTES) return reason;
-	return TextDecoder_decode(encoded.subarray(0, MAX_CLOSE_REASON_BYTES));
+	let end = MAX_CLOSE_REASON_BYTES;
+	// Never split a multi-byte UTF-8 sequence (avoids U+FFFD replacement bytes)
+	while (end > 0 && (encoded[end] & 0xc0) === 0x80) {
+		end--;
+	}
+	if (end > 0) {
+		const b = encoded[end - 1];
+		const expectedLen =
+			(b & 0x80) === 0
+				? 1
+				: (b & 0xe0) === 0xc0
+					? 2
+					: (b & 0xf0) === 0xe0
+						? 3
+						: (b & 0xf8) === 0xf0
+							? 4
+							: 1;
+		if (end - 1 + expectedLen > MAX_CLOSE_REASON_BYTES) {
+			end--;
+		}
+	}
+	return TextDecoder_decode(encoded.subarray(0, end));
 }
 
 function extractStreamErrorCode(reason: unknown): number {
@@ -779,6 +800,8 @@ export default function (client: ScramjetClient, self: Self) {
 						try {
 							await opened;
 						} catch (err) {
+							void readable.cancel(err).catch(() => {});
+							void writable.abort(err).catch(() => {});
 							closePortSafe(readCh.port1);
 							closePortSafe(writeCh.port1);
 							throw err;
@@ -809,6 +832,7 @@ export default function (client: ScramjetClient, self: Self) {
 						try {
 							await opened;
 						} catch (err) {
+							void writable.abort(err).catch(() => {});
 							closePortSafe(writeCh.port1);
 							throw err;
 						}

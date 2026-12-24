@@ -334,12 +334,12 @@ class ExecutionContextWrapper {
 		inherited?.dependents.add(this);
 		const onPageHide = (event: PageTransitionEvent) => {
 			if (!event.isTrusted) return;
-			// an inherited context that hides without its parent is gone for good
-			if (!event.persisted) {
-				inherited?.dependents.delete(this);
-				this.disconnectAll();
-				return;
-			}
+			// an inherited context that hides without its parent is gone for good;
+			// keep the transport open in case Chromium reuses this Window (e.g. an
+			// already-hooked initial about:blank frame navigating to its target URL).
+			// WebTransport sessions and child workers close on pagehide independently,
+			// and the controller cleans up the channel when the port closes.
+			if (!event.persisted) inherited?.dependents.delete(this);
 			this.setHidden(true);
 		};
 		const onPageShow = (event: PageTransitionEvent) => {
@@ -357,13 +357,6 @@ class ExecutionContextWrapper {
 		);
 
 		this.injectScramjet();
-	}
-
-	private disconnectAll(): undefined {
-		this.transport.disconnect();
-		for (const dependent of this.dependents) dependent.disconnectAll();
-		this.dependents.clear();
-		return undefined;
 	}
 
 	private setHidden(hidden: boolean): undefined {

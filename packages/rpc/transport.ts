@@ -161,7 +161,8 @@ type ProxyAwareTransport = ProxyTransport & {
 	): ReturnType<ProxyTransport["request"]>;
 };
 
-// Snapshot before any page script or proxy hook can replace global MessageChannel/MessagePort/MessageEvent
+// Snapshot before any page script or proxy hook can replace global MessageChannel/MessagePort/MessageEvent/Function.prototype.call
+const Reflect_apply = Reflect.apply;
 const NativeMessageChannel = MessageChannel;
 const MessagePort_postMessage = MessagePort.prototype.postMessage;
 const MessagePort_start = MessagePort.prototype.start;
@@ -172,20 +173,36 @@ const MessageEvent_data = Object.getOwnPropertyDescriptor(
 	"data",
 )?.get;
 const post = (port: MessagePort, data: any, transfer?: Transferable[]) => {
-	MessagePort_postMessage.call(port, data, transfer as any);
+	Reflect_apply(MessagePort_postMessage, port, [data, transfer as any]);
+};
+const startPort = (port: MessagePort) => {
+	Reflect_apply(MessagePort_start, port, []);
+};
+const closePort = (port: MessagePort) => {
+	Reflect_apply(MessagePort_close, port, []);
 };
 const readMessageData = (ev: MessageEvent): any =>
-	MessageEvent_data ? MessageEvent_data.call(ev) : ev.data;
+	MessageEvent_data ? Reflect_apply(MessageEvent_data, ev, []) : ev.data;
 const listenPortMessage = (
 	port: MessagePort,
 	onMessage: (data: any) => void,
 	onError?: (ev: Event) => void,
+	onClose?: () => void,
 ) => {
-	EventTarget_addEventListener.call(port, "message", (ev: Event) => {
-		onMessage(readMessageData(ev as MessageEvent));
-	});
+	Reflect_apply(EventTarget_addEventListener, port, [
+		"message",
+		(ev: Event) => {
+			onMessage(readMessageData(ev as MessageEvent));
+		},
+	]);
 	if (onError) {
-		EventTarget_addEventListener.call(port, "messageerror", onError);
+		Reflect_apply(EventTarget_addEventListener, port, [
+			"messageerror",
+			onError,
+		]);
+	}
+	if (onClose) {
+		Reflect_apply(EventTarget_addEventListener, port, ["close", onClose]);
 	}
 };
 
@@ -239,7 +256,7 @@ export class DeferredPortSink {
 	attach(port: MessagePort): void {
 		if (this.closed || this.port) {
 			try {
-				MessagePort_close.call(port);
+				closePort(port);
 			} catch {
 				// ignore
 			}
@@ -254,8 +271,11 @@ export class DeferredPortSink {
 			(ev) => {
 				console.error("onmessageerror (this should never happen!)", ev);
 			},
+			() => {
+				this.fail(new Error("Worker transport port closed"));
+			},
 		);
-		MessagePort_start.call(port);
+		startPort(port);
 		const queued = this.queue.splice(0);
 		for (let i = 0; i < queued.length; i++) {
 			const item = queued[i];
@@ -274,7 +294,7 @@ export class DeferredPortSink {
 		this.queue.length = 0;
 		if (this.port) {
 			try {
-				MessagePort_close.call(this.port);
+				closePort(this.port);
 			} catch {
 				// ignore
 			}
@@ -355,7 +375,7 @@ export class RemoteTransport implements ProxyTransport {
 			return { result, port };
 		} catch (error) {
 			try {
-				MessagePort_close.call(port);
+				closePort(port);
 			} catch {
 				// ignore
 			}
@@ -405,7 +425,7 @@ export class RemoteTransport implements ProxyTransport {
 					console.error("onmessageerror (this should never happen!)", ev);
 				},
 			);
-			MessagePort_start.call(port);
+			startPort(port);
 		}
 		// A link that was handed over already connected needs no ready message
 		if (options.ready) {
@@ -477,7 +497,7 @@ export class RemoteTransport implements ProxyTransport {
 				onerror("Message error in transport port");
 			},
 		);
-		MessagePort_start.call(port);
+		startPort(port);
 
 		return [
 			(data) => {
@@ -564,6 +584,11 @@ export type ServeTransportOptions = {
 	onRequest?: (
 		args: TransportToController["request"][0],
 	) => void | TransferrableResponse | Promise<void | TransferrableResponse>;
+	/** Lets the serving side adjust WebSocket handshake headers before connecting */
+	onConnect?: (args: {
+		url: URL;
+		requestHeaders: RawHeaders;
+	}) => void | RawHeaders | Promise<void | RawHeaders>;
 };
 
 /** The methods that answer a {@link RemoteTransport}, for a port or an RpcLink channel */
@@ -587,7 +612,7 @@ export function remoteTransportMethods(
 			options.openWebTransport ??
 			(async (req) => {
 				try {
-					MessagePort_close.call(req.port);
+					closePort(req.port);
 				} catch {
 					// ignore
 				}
@@ -637,10 +662,13 @@ export function remoteTransportMethods(
 			const transport = current();
 			if (!transport.ready) await transport.init();
 			const remote = new URL(url);
+			const headers =
+				(await options.onConnect?.({ url: remote, requestHeaders })) ??
+				requestHeaders;
 			const [send, close] = transport.connect(
 				remote,
 				protocols,
-				requestHeaders,
+				headers,
 				(protocol, extensions) => {
 					resolve({ result: "success", protocol, extensions });
 				},

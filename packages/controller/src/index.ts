@@ -32,6 +32,7 @@ import {
 	identityName,
 	wasmNamespace,
 	messageFields,
+	registrableDomain,
 } from "@mercuryworkshop/scramjet";
 import { CONTROLLERFRAME } from "./symbols";
 import {
@@ -302,6 +303,7 @@ type TransportChannel = {
 	port: MessagePort;
 	rpc: RpcHelper<TransportToController, ControllerToTransport>;
 	isWorker: boolean;
+	children: Set<string>;
 	/** cleared while the page is hidden or gone */
 	receivesCookies: boolean;
 	/** set when the page misses a deadline: it gets no updates until it answers, then a snapshot */
@@ -512,10 +514,15 @@ export class Controller {
 	};
 
 	private detachTransportChannel(channel: TransportChannel): void {
-		this.transportChannels.delete(channel);
+		if (!this.transportChannels.delete(channel)) return;
 		if (channel.id && this.workerChannelsById.get(channel.id) === channel) {
 			this.workerChannelsById.delete(channel.id);
 		}
+		for (const childId of Array.from(channel.children)) {
+			const child = this.workerChannelsById.get(childId);
+			if (child) this.detachTransportChannel(child);
+		}
+		channel.children.clear();
 		this.webTransportManager.closeOwnerSessions(channel);
 		for (const callback of channel.rpc.promiseCallbacks.values()) {
 			callback.reject(new Error("Scramjet transport channel closed"));
@@ -545,19 +552,61 @@ export class Controller {
 			id: channelId,
 			port,
 			isWorker,
+			children: new Set<string>(),
 			receivesCookies: true,
 			behind: false,
 		} as TransportChannel;
+		// Clean up channel and owned WebTransport sessions if the peer exits abruptly
+		port.addEventListener("close", () => {
+			this.detachTransportChannel(channel);
+		});
 		// the transport is read on every request and socket, so a transport
 		// swapped with `setTransport` reaches the pages already connected
 		channel.rpc = serveRemoteTransport(port, {
 			transport: () => this.transport,
 			resolveProxy: (url) => this.init.resolveProxy?.(url),
+			onConnect: isWorker
+				? async ({ url, requestHeaders }) => {
+						// Dedicated workers start with an empty jar until the first port
+						// snapshot arrives; populate Cookie from the controller's authoritative
+						// jar for synchronous startup WebSockets when absent.
+						const hasCookie = requestHeaders.some(
+							([k]) => k.toLowerCase() === "cookie",
+						);
+						if (hasCookie) return requestHeaders;
+						await this.loadSavedCookies().catch(() => {});
+						const originHeader =
+							requestHeaders.find(([k]) => k.toLowerCase() === "origin")?.[1] ??
+							"null";
+						let sameSite = false;
+						if (originHeader && originHeader !== "null") {
+							try {
+								sameSite =
+									registrableDomain(new URL(originHeader).hostname) ===
+									registrableDomain(url.hostname);
+							} catch {
+								sameSite = false;
+							}
+						}
+						const cookies = this.cookieJar.getCookies(
+							url,
+							false,
+							sameSite ? "strict" : "cross-site",
+						);
+						if (!cookies) return requestHeaders;
+						return [...requestHeaders, ["Cookie", cookies]];
+					}
+				: undefined,
 			linkWorkerTransport: async ({ port: workerPort, channelId: childId }) => {
-				this.attachTransportPort(workerPort, true, childId);
+				const child = this.attachTransportPort(workerPort, true, childId);
+				if (child && childId) {
+					channel.children.add(childId);
+				}
 			},
 			disconnectTransport: async (args) => {
 				if (args?.channelId) {
+					if (!channel.children.has(args.channelId)) return;
+					channel.children.delete(args.channelId);
 					const child = this.workerChannelsById.get(args.channelId);
 					if (child) this.detachTransportChannel(child);
 					return;
@@ -581,6 +630,21 @@ export class Controller {
 							[],
 						];
 					}
+				}
+				if (
+					this.closed ||
+					this.closing ||
+					!this.transportChannels.has(channel)
+				) {
+					try {
+						req.port.close();
+					} catch {
+						// ignore
+					}
+					return [
+						{ result: "failure", error: "Transport channel is closed" },
+						[],
+					];
 				}
 				const result = await this.webTransportManager.open(
 					req,
@@ -1100,14 +1164,19 @@ export class Frame {
 					(()=>{
 						const apply = Reflect.apply;
 						const hasOwn = Object.prototype.hasOwnProperty;
+						const getProto = Object.getPrototypeOf;
+						const isArray = Array.isArray;
+						const NativeURL = URL;
+						const NativeError = Error;
 						const getEventData = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data").get;
 						const stopImmediate = Event.prototype.stopImmediatePropagation;
 						const addListener = EventTarget.prototype.addEventListener;
 						const removeListener = EventTarget.prototype.removeEventListener;
 						const NativePort = typeof MessagePort === "function" ? MessagePort : null;
+						const NativePortProto = NativePort ? NativePort.prototype : null;
 						const isPort = (v) => {
-							if (!NativePort || !v || typeof v !== "object") return false;
-							try { return Object.getPrototypeOf(v) === NativePort.prototype; } catch { return false; }
+							if (!NativePortProto || !v || typeof v !== "object") return false;
+							try { return getProto(v) === NativePortProto; } catch { return false; }
 						};
 						const { ScramjetClient, CookieJar, DeferredPortSink, RemoteTransport, setWasm } = self[${JSON.stringify(this.scramjetConfig.identity.runtimeNamespace)}];
 						delete self[${JSON.stringify(this.scramjetConfig.identity.runtimeNamespace)}];
@@ -1116,11 +1185,12 @@ export class Frame {
 						delete self[${JSON.stringify(this.scramjetConfig.identity.wasmNamespace)}];
 
 						const sjconfig = ${JSON.stringify(this.scramjetConfig)};
-						const prefix = new URL("${this.prefix}", location.href);
+						const prefix = new NativeURL("${this.prefix}", location.href);
 						const cookieJar = new CookieJar();
+						const isDataWorker = ${JSON.stringify(meta.origin.protocol === "data:")};
 
 						let transport = null;
-						if ("DedicatedWorkerGlobalScope" in self && typeof DeferredPortSink === "function" && typeof RemoteTransport === "function") {
+						if (!isDataWorker && "DedicatedWorkerGlobalScope" in self && typeof DeferredPortSink === "function" && typeof RemoteTransport === "function") {
 							const sink = new DeferredPortSink();
 							transport = new RemoteTransport(sink, {
 								cookies: {
@@ -1130,12 +1200,12 @@ export class Frame {
 										} else if (update.options && update.options.clear) {
 											cookieJar.clear();
 										}
-										if (Array.isArray(update.cookies)) {
+										if (isArray(update.cookies)) {
 											for (let i = 0; i < update.cookies.length; i++) {
 												const entry = update.cookies[i];
 												if (entry && typeof entry.url === "string" && typeof entry.cookie === "string") {
 													try {
-														cookieJar.setCookies(entry.cookie, new URL(entry.url));
+														cookieJar.setCookies(entry.cookie, new NativeURL(entry.url));
 													} catch {}
 												}
 											}
@@ -1148,6 +1218,7 @@ export class Frame {
 							});
 							const bootstrapField = ${JSON.stringify(messageFields.workerBootstrap)};
 							const onBootstrap = (ev) => {
+								if (!ev || !ev.isTrusted) return;
 								let data;
 								try { data = apply(getEventData, ev, []); } catch { return; }
 								if (
@@ -1157,13 +1228,13 @@ export class Frame {
 								) return;
 								const payload = data[bootstrapField];
 								if (!payload || typeof payload !== "object") return;
-								if (payload.failed) {
+								if (apply(hasOwn, payload, ["failed"]) && payload.failed) {
 									apply(stopImmediate, ev, []);
 									apply(removeListener, self, ["message", onBootstrap, true]);
-									sink.fail(new Error("Worker transport is unavailable"));
+									sink.fail(new NativeError("Worker transport is unavailable"));
 									return;
 								}
-								if (isPort(payload.port)) {
+								if (apply(hasOwn, payload, ["port"]) && isPort(payload.port)) {
 									apply(stopImmediate, ev, []);
 									apply(removeListener, self, ["message", onBootstrap, true]);
 									sink.attach(payload.port);

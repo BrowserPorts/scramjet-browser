@@ -114,6 +114,9 @@ export function parseCertHashHex(value: string): Uint8Array[] | undefined {
 	const clean = value.trim().replace(/:/g, "");
 	if (!clean) return undefined;
 	if (clean.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(clean)) {
+		console.warn(
+			"[scramjet-demo] Ignoring malformed wispWtCertHash (expected 64 hex chars)",
+		);
 		return undefined;
 	}
 	const bytes = new Uint8Array(32);

@@ -55,8 +55,10 @@ export default function (client: ScramjetClient, self: Self) {
 		client.Trap("name", {
 			get(ctx) {
 				const name = ctx.get() as string;
+				// `data:` workers are never prefixed, so preserve names like `"1:foo"`.
 				if (
 					typeof name === "string" &&
+					client.url.protocol !== "data:" &&
 					(String_startsWith(name, "1:") || String_startsWith(name, "0:"))
 				) {
 					return String_substring(name, 2);
@@ -169,12 +171,27 @@ export default function (client: ScramjetClient, self: Self) {
 						workerPorts.set(worker, cleanup);
 						activeCleanups.add(cleanup);
 
-						// Link controller side first; if the host doesn't serve worker
-						// linking (e.g. game-host), notify the worker so queued RPCs
-						// fail cleanly instead of hanging forever.
-						parentTransport
-							.linkWorkerTransport(channel.port2, channelId)
-							.catch(() => {
+						// Link controller side first; only transfer `port1` once linking
+						// succeeds, or deliver a single `{ failed: true }` bootstrap on
+						// rejection so queued RPCs fail immediately without leaking a stray
+						// message to page listeners.
+						parentTransport.linkWorkerTransport(channel.port2, channelId).then(
+							() => {
+								if (cleaned) return;
+								try {
+									new client.native.Worker(worker).postMessage(
+										{
+											[messageFields.workerBootstrap]: {
+												port: channel.port1,
+											},
+										},
+										[channel.port1],
+									);
+								} catch {
+									cleanup();
+								}
+							},
+							() => {
 								cleanup();
 								try {
 									new client.native.Worker(worker).postMessage({
@@ -183,19 +200,8 @@ export default function (client: ScramjetClient, self: Self) {
 								} catch {
 									// ignore
 								}
-							});
-						try {
-							new client.native.Worker(worker).postMessage(
-								{
-									[messageFields.workerBootstrap]: {
-										port: channel.port1,
-									},
-								},
-								[channel.port1],
-							);
-						} catch {
-							cleanup();
-						}
+							},
+						);
 					} else {
 						try {
 							new client.native.Worker(worker).postMessage({
