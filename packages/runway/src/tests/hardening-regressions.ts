@@ -60,6 +60,30 @@ export default [
 				void f.contentWindow;
 				await loaded;
 				void f.contentWindow.document.referrer;
+
+				// Verify srcdoc MutationObserver cannot extract any lookup secret
+				// or obtain a ScramjetClient via CustomEvent.
+				let leakedSecret = false;
+				const sf = document.createElement("iframe");
+				const mo = new MutationObserver((records) => {
+					for (const { oldValue } of records) {
+						for (const [, b64] of (oldValue ?? "").matchAll(/base64,([\w+/=]+)/g)) {
+							const decoded = atob(b64);
+							if (
+								decoded.includes("clientLookupSecret") ||
+								decoded.includes("documentHandoffSecret")
+							) {
+								leakedSecret = true;
+							}
+						}
+					}
+				});
+				mo.observe(sf, { attributes: true, attributeOldValue: true });
+				sf.srcdoc = "a";
+				sf.srcdoc = "b";
+				await new Promise((r) => setTimeout(r, 30));
+				mo.disconnect();
+				assertEqual(leakedSecret, false, "srcdoc must not serialize any client lookup secret");
 			} finally {
 				WeakMap.prototype.get = origGet;
 				delete Object.prototype.bubbles;
@@ -130,6 +154,36 @@ export default [
 			}
 			assertEqual(rewrappedFailed, true, "re-wrapped no-cors->cors POST Request must enforce CORS");
 
+			// Cloned, re-wrapped no-cors->same-origin Request must preserve mode override.
+			let clonedFailed = false;
+			try {
+				const r1 = new Request(cross + "/plain", {
+					method: "POST",
+					mode: "no-cors",
+					credentials: "include",
+					body: "x",
+				});
+				const r2 = new Request(r1, { mode: "same-origin" }).clone();
+				await fetch(r2);
+			} catch (e) {
+				clonedFailed = e instanceof TypeError;
+			}
+			assertEqual(clonedFailed, true, "cloned re-wrapped no-cors->same-origin Request must reject with TypeError");
+
+			// Cache.add with cross-origin no-cors must reject and never cache body.
+			const cache = await caches.open("hardening-nocors-test");
+			let cacheAddFailed = false;
+			try {
+				await cache.add(
+					new Request(cross + "/plain", { mode: "no-cors", credentials: "include" }),
+				);
+			} catch (e) {
+				cacheAddFailed = e instanceof TypeError;
+			}
+			assertEqual(cacheAddFailed, true, "Cache.add with cross-origin no-cors must reject with TypeError");
+			assertEqual(await cache.match(cross + "/plain"), undefined, "rejected Cache.add must not store entry");
+			await caches.delete("hardening-nocors-test");
+
 			const getRewrapped = new Request(new Request("/same", { method: "GET" }), { mode: "cors" });
 			const sameRes = await fetch(getRewrapped);
 			assertEqual(await sameRes.text(), "same-ok", "same-origin re-wrapped GET Request succeeds");
@@ -194,6 +248,21 @@ export default [
 			document.body.appendChild(f2);
 			await Promise.race([f2Loaded, new Promise((r) => setTimeout(r, 400))]);
 
+			// Namespace-prefixed XHTML elements (e.g. <h:iframe srcdoc=...>) must
+			// fail closed so no unrewritten script can run.
+			const prefixedIframeXml =
+				'<h:html xmlns:h="http://www.w3.org/1999/xhtml"><h:body>' +
+				'<h:iframe srcdoc="&lt;script&gt;top.postMessage(&quot;xml-ran:prefixed-iframe&quot;,&quot;*&quot;)&lt;/scr' + 'ipt&gt;"></h:iframe>' +
+				'</h:body></h:html>';
+			const blobUrl3 = URL.createObjectURL(
+				new Blob([prefixedIframeXml], { type: "application/xhtml+xml" }),
+			);
+			const f3 = document.createElement("iframe");
+			const f3Loaded = new Promise((r) => { f3.onload = r; f3.onerror = r; });
+			f3.src = blobUrl3;
+			document.body.appendChild(f3);
+			await Promise.race([f3Loaded, new Promise((r) => setTimeout(r, 400))]);
+
 			await new Promise((r) => setTimeout(r, 150));
 			assertEqual(signals.join(","), "", "fail-closed XML blob/data documents must not execute script");
 			pass("blob and data XML documents fail closed");
@@ -208,11 +277,13 @@ export default [
 			document.cookie = "opener_only=1; path=/";
 			const cross = "http://127.0.0.1:" + location.port;
 
+			// Set src before appendChild and synchronously touch contentWindow so
+			// Scramjet proactively hooks the initial about:blank Window and
+			// Chromium genuinely reuses that exact Window when /cross commits.
 			const f = document.createElement("iframe");
+			f.src = cross + "/cross";
 			document.body.appendChild(f);
-			// Proactively hook the initial about:blank window in the parent bundle
-			// before navigating it to a different logical origin.
-			void f.contentWindow.document;
+			f.contentWindow.__reusedMarker = 42;
 
 			const result = await new Promise((resolve) => {
 				window.addEventListener("message", (ev) => {
@@ -220,9 +291,13 @@ export default [
 						resolve(ev.data);
 					}
 				});
-				f.src = cross + "/cross";
 			});
 
+			assertEqual(
+				result.reusedMarker,
+				42,
+				"test must exercise a genuinely reused Window object",
+			);
 			assertEqual(
 				result.initialCookie.includes("opener_only"),
 				false,
@@ -243,14 +318,16 @@ export default [
 					res.writeHead(200, { "Content-Type": "text/html" });
 					res.end(`<!doctype html><script>
 						(async () => {
+							const reusedMarker = window.__reusedMarker;
 							const initialCookie = document.cookie;
 							document.cookie = "cross_written=yes; path=/";
 							// Allow async cookie sync to reach controller before fetch
-							await new Promise((r) => setTimeout(r, 50));
+							await new Promise((r) => setTimeout(r, 100));
 							const r = await fetch("/echo-cookie");
 							const header = await r.text();
 							parent.postMessage({
 								tag: "reused-cross-result",
+								reusedMarker,
 								initialCookie,
 								serverSawCrossCookie: header.includes("cross_written=yes"),
 							}, "*");
@@ -259,6 +336,36 @@ export default [
 				} else if (path === "/echo-cookie") {
 					res.writeHead(200, { "Content-Type": "text/plain" });
 					res.end(String(req.headers.cookie || ""));
+				}
+			});
+		},
+	}),
+	serverTest({
+		name: "hardening-uncontrolled-cross-origin-script",
+		autoPass: false,
+		js: `
+			const cross = "http://127.0.0.1:" + location.port;
+			const f = document.createElement("iframe");
+			document.body.appendChild(f);
+			const doc = f.contentDocument;
+			const ran = new Promise((resolve, reject) => {
+				f.contentWindow.__scriptDone = resolve;
+				setTimeout(() => reject(new Error("cross-origin script in about:blank timed out")), 3000);
+			});
+			const s = doc.createElement("script");
+			s.src = cross + "/cross.js";
+			doc.body.appendChild(s);
+			const val = await ran;
+			assertEqual(val, "cross-script-ok", "cross-origin no-cors script must execute inside about:blank frame");
+			pass("uncontrolled cross-origin script verified");
+		`,
+		start: async (server) => {
+			server.on("request", (req, res) => {
+				if (res.headersSent) return;
+				const path = (req.url || "").split("?")[0] || "";
+				if (path === "/cross.js") {
+					res.writeHead(200, { "Content-Type": "application/javascript" });
+					res.end('window.__scriptDone("cross-script-ok");');
 				}
 			});
 		},
