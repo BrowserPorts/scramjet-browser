@@ -685,9 +685,13 @@ export function remoteTransportMethods(
 			const transport = current();
 			if (!transport.ready) await transport.init();
 			const remote = new URL(url);
-			const headers =
-				(await options.onConnect?.({ url: remote, requestHeaders })) ??
-				requestHeaders;
+			const overrideHeaders = await options.onConnect?.({
+				url: remote,
+				requestHeaders,
+			});
+			const headers: RawHeaders = Array.isArray(overrideHeaders)
+				? overrideHeaders
+				: requestHeaders;
 			const [send, close] = transport.connect(
 				remote,
 				protocols,

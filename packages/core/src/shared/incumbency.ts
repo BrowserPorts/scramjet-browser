@@ -60,6 +60,58 @@ function raiseStackLimit(frames: number): () => void {
 	return () => {};
 }
 
+let rawFramesFormatterInstalled = false;
+
+/**
+ * Recorded by `shared/error.ts` once its `Error.prepareStackTrace` accessor is
+ * installed, so `rawCallSites` only pays for the `RAWFRAMES` probe when that
+ * fast path actually exists.
+ */
+export function setRawFramesFormatterInstalled(installed: boolean): void {
+	rawFramesFormatterInstalled = installed;
+}
+
+/**
+ * Swap `Error.prepareStackTrace` by descriptor for the duration of a call,
+ * deleting it on restore when it was absent so `Object.keys(Error)` never gains
+ * an enumerable `prepareStackTrace: undefined` property.
+ */
+function swapPrepareStackTrace(
+	temp: (_e: Error, frames: CallSite[]) => CallSite[],
+): (() => void) | null {
+	const saved = Object_getOwnPropertyDescriptor(Error, "prepareStackTrace");
+	const replacement = {
+		value: temp,
+		writable: true,
+		configurable: true,
+		enumerable: saved ? saved.enumerable : false,
+	};
+
+	if (!saved) {
+		Object_defineProperty(Error, "prepareStackTrace", replacement);
+
+		return () => {
+			Reflect_deleteProperty(Error, "prepareStackTrace");
+		};
+	}
+	if (saved.configurable) {
+		Object_defineProperty(Error, "prepareStackTrace", replacement);
+
+		return () => {
+			Object_defineProperty(Error, "prepareStackTrace", saved);
+		};
+	}
+	if ("value" in saved && saved.writable) {
+		(Error as any).prepareStackTrace = temp;
+
+		return () => {
+			(Error as any).prepareStackTrace = saved.value;
+		};
+	}
+
+	return null;
+}
+
 /**
  * The CallSites for the current stack, past the formatter a page sees - at
  * least `frames` of them, counting this function's own, where the stack is
@@ -70,40 +122,43 @@ function raiseStackLimit(frames: number): () => void {
  * setting one for the length of the call and putting the old one back.
  */
 export function rawCallSites(frames: number): CallSite[] | null {
-	// constructed here rather than in a helper, which would be a frame of its
-	// own at the top of every stack
-	let restore = raiseStackLimit(frames);
-	let err: Error;
-	try {
-		err = new Error();
-	} finally {
-		restore();
-	}
-	err[RAWFRAMES] = true;
-
-	try {
-		const asis = err.stack as unknown;
-		if (Array_isArray(asis)) return asis as CallSite[];
-	} catch {
-		// a formatter that throws is not one to keep asking
-	}
-
-	try {
-		const saved = (Error as any).prepareStackTrace;
+	if (rawFramesFormatterInstalled) {
+		// constructed here rather than in a helper, which would be a frame of its
+		// own at the top of every stack
+		const restore = raiseStackLimit(frames);
+		let err: Error;
 		try {
-			(Error as any).prepareStackTrace = (_e: Error, frames: CallSite[]) =>
-				frames;
-			restore = raiseStackLimit(frames);
+			err = new Error();
+		} finally {
+			restore();
+		}
+		err[RAWFRAMES] = true;
+
+		try {
+			const asis = err.stack as unknown;
+			if (Array_isArray(asis)) return asis as CallSite[];
+		} catch {
+			// a formatter that throws is not one to keep asking
+		}
+	}
+
+	try {
+		const restorePst = swapPrepareStackTrace(
+			(_e: Error, stackFrames: CallSite[]) => stackFrames,
+		);
+		if (!restorePst) return null;
+		try {
+			const restoreLimit = raiseStackLimit(frames);
 			let stack: unknown;
 			try {
 				stack = new Error().stack;
 			} finally {
-				restore();
+				restoreLimit();
 			}
 
 			return Array_isArray(stack) ? (stack as CallSite[]) : null;
 		} finally {
-			(Error as any).prepareStackTrace = saved;
+			restorePst();
 		}
 	} catch {
 		return null;

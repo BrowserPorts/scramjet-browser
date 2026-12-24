@@ -14,6 +14,7 @@ import {
 	rewriteCss,
 	rewriteHtml,
 	rewriteJs,
+	rewriteJsAsync,
 	rewriteWorkers,
 	ScramjetHeaders,
 } from "@/shared";
@@ -334,7 +335,7 @@ export async function rewriteBody(
 					return response.body;
 				}
 
-				let rewritten = rewriteJs(
+				let rewritten = await rewriteJsAsync(
 					new _Uint8Array(await response.arrayBuffer()),
 					response.url,
 					handler.context,

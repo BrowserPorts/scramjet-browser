@@ -396,9 +396,17 @@ function isAboutBlankOrSrcdoc(url: _URL): boolean {
 	);
 }
 
+export interface ScramjetFacadeBridge {
+	unwrap<T>(value: T): T;
+	expose<T>(value: T): T;
+	exposeFragment?(fragment: string): string;
+	concealFragment?(fragment: string): string;
+}
+
 export class ScramjetClient {
 	locationProxy: any;
 	indirectEval: any;
+	facadeBridge: ScramjetFacadeBridge | null = null;
 	private readonly creatorOrigin: string | null;
 	/** the creator's {@link originKey}, for a document that inherits it */
 	private readonly creatorOriginKey: string | null;
@@ -1001,8 +1009,74 @@ export class ScramjetClient {
 		);
 	}
 
+	setFacadeBridge(bridge: ScramjetFacadeBridge | null): void {
+		this.facadeBridge = bridge;
+	}
+
+	unwrapFacade<T>(value: T): T {
+		const bridge = this.facadeBridge;
+		return bridge &&
+			value !== null &&
+			(typeof value === "object" || typeof value === "function")
+			? bridge.unwrap(value)
+			: value;
+	}
+
+	exposeFacade<T>(value: T): T {
+		const bridge = this.facadeBridge;
+		return bridge &&
+			value !== null &&
+			(typeof value === "object" || typeof value === "function")
+			? bridge.expose(value)
+			: value;
+	}
+
+	exposeUrlFragment(url: string): string {
+		const expose = this.facadeBridge?.exposeFragment;
+		if (!expose) return url;
+		try {
+			const parsed = new _URL(url);
+			if (!parsed.hash) return url;
+			const mapped = expose(parsed.hash);
+			if (mapped === parsed.hash) return url;
+			parsed.hash = mapped;
+			return parsed.href;
+		} catch {
+			return url;
+		}
+	}
+
+	concealUrlFragment(url: string): string {
+		const conceal = this.facadeBridge?.concealFragment;
+		if (!conceal) return url;
+		try {
+			const current = this.url;
+			const parsed = new _URL(url, current.href);
+			if (
+				parsed.origin !== current.origin ||
+				parsed.pathname !== current.pathname ||
+				parsed.search !== current.search ||
+				!parsed.hash
+			) {
+				return url;
+			}
+			const mapped = conceal(parsed.hash);
+			if (mapped === parsed.hash) return url;
+			parsed.hash = mapped;
+			return parsed.href;
+		} catch {
+			return url;
+		}
+	}
+
 	get url(): _URL {
-		return new _URL(this.unrewriteUrl(this.global.location.href));
+		const parsed = new _URL(this.unrewriteUrl(this.global.location.href));
+		const expose = this.facadeBridge?.exposeFragment;
+		if (expose && parsed.hash) {
+			const mapped = expose(parsed.hash);
+			if (mapped !== parsed.hash) parsed.hash = mapped;
+		}
+		return parsed;
 	}
 
 	set url(url: _URL | string) {
@@ -1018,17 +1092,16 @@ export class ScramjetClient {
 		const sender =
 			(iswindow ? incumbentFor(this, interceptDepth(this)) : null) ?? this;
 
+		const navProps = { url };
 		Tap.dispatch(
 			this.hooks.lifecycle.navigate,
 			{
 				type: "location",
 			},
-			{
-				url,
-			},
+			navProps,
 		);
 
-		const rewritten = sender.rewriteUrl(url, {
+		const rewritten = sender.rewriteUrl(this.concealUrlFragment(navProps.url), {
 			navigateType: "location",
 			isIframe:
 				iswindow && typeof this.parentFrame() === "object" ? "1" : undefined,
@@ -1042,8 +1115,9 @@ export class ScramjetClient {
 	 * does the rest, as it does for a page that is not proxied.
 	 */
 	setHash(value: string): void {
+		const conceal = this.facadeBridge?.concealFragment;
 		const next = new _URL(this.url.href);
-		next.hash = value;
+		next.hash = conceal ? conceal(value) : value;
 		const real = new _URL(
 			this.rewriteUrl(next.href, { navigateType: "location" }),
 		);

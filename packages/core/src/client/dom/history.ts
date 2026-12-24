@@ -12,7 +12,7 @@ export default function (client: ScramjetClient, _self: Self) {
 	const stateUrlRejected = (
 		method: string,
 		url: string,
-		documentUrl: URL
+		documentUrl: URL,
 	): DOMException =>
 		client.errors.domException("SecurityError", {
 			execute: method,
@@ -29,7 +29,7 @@ export default function (client: ScramjetClient, _self: Self) {
 	const resolveStateUrl = (
 		history: History,
 		url: string | null,
-		method: string
+		method: string,
 	): string | null => {
 		// null is the IDL default and means the entry keeps the document's URL.
 		// Chrome reads "" the same way - the spec would parse it, against the
@@ -72,6 +72,12 @@ export default function (client: ScramjetClient, _self: Self) {
 			client.box.historyUrls.set(relevantclient, urls);
 		}
 
+		const conceal = relevantclient.facadeBridge?.concealFragment;
+		if (conceal && parsed.hash) {
+			const mapped = conceal(parsed.hash);
+			if (mapped !== parsed.hash) parsed.hash = mapped;
+		}
+
 		const [site, fragment] = splitFragment(parsed.href);
 		const known = urls.get(site);
 		if (known !== undefined) return known + (fragment ?? "");
@@ -79,7 +85,7 @@ export default function (client: ScramjetClient, _self: Self) {
 		const rewritten = rewriteHistoryUrl(
 			parsed,
 			relevantclient.context,
-			relevantclient.meta
+			relevantclient.meta,
 		);
 		urls.set(site, splitFragment(rewritten)[0]);
 
@@ -91,31 +97,33 @@ export default function (client: ScramjetClient, _self: Self) {
 		Tap.dispatch(
 			relevantclient.hooks.lifecycle.navigate,
 			{ type: "history" },
-			{ url: relevantclient.url.href }
+			{ url: relevantclient.url.href },
 		);
 	};
 
-	client.Intercept(class extends History {
-		@Arguments("any", "DOMString", "optional USVString? url = null")
-		@Returns("undefined")
-		pushState(data: any, unused: string, url: string | null = null): void {
-			void super.length;
+	client.Intercept(
+		class extends History {
+			@Arguments("any", "DOMString", "optional USVString? url = null")
+			@Returns("undefined")
+			pushState(data: any, unused: string, url: string | null = null): void {
+				void super.length;
 
-			super.pushState(data, unused, resolveStateUrl(this, url, "pushState"));
-			dispatchNavigate(this);
-		}
+				super.pushState(data, unused, resolveStateUrl(this, url, "pushState"));
+				dispatchNavigate(this);
+			}
 
-		@Arguments("any", "DOMString", "optional USVString? url = null")
-		@Returns("undefined")
-		replaceState(data: any, unused: string, url: string | null = null): void {
-			void super.length;
+			@Arguments("any", "DOMString", "optional USVString? url = null")
+			@Returns("undefined")
+			replaceState(data: any, unused: string, url: string | null = null): void {
+				void super.length;
 
-			super.replaceState(
-				data,
-				unused,
-				resolveStateUrl(this, url, "replaceState")
-			);
-			dispatchNavigate(this);
-		}
-	});
+				super.replaceState(
+					data,
+					unused,
+					resolveStateUrl(this, url, "replaceState"),
+				);
+				dispatchNavigate(this);
+			}
+		},
+	);
 }

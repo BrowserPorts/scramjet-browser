@@ -68,6 +68,11 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 		wrappedTop = current;
 	}
 
+	const exposeManagedWindow = (w: Window | null): Window | null => {
+		if (!w || client.box.crossOriginWindows.has(w)) return w;
+		return client.exposeFacade(w);
+	};
+
 	return function (identifier: any) {
 		if (identifier === self.location) return client.locationProxy;
 		if (identifier !== null && typeof identifier === "object") {
@@ -79,9 +84,27 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 		}
 		if (iswindow) {
 			if (identifier === self.parent) {
-				return wrapWindowFor(client, wrappedParent);
+				return exposeManagedWindow(wrapWindowFor(client, wrappedParent));
 			} else if (identifier === self.top) {
-				return wrapWindowFor(client, wrappedTop);
+				return exposeManagedWindow(wrapWindowFor(client, wrappedTop));
+			}
+		}
+		if (
+			client.facadeBridge &&
+			identifier !== null &&
+			(typeof identifier === "object" || typeof identifier === "function")
+		) {
+			const raw = client.facadeBridge.unwrap(identifier);
+			if (raw !== identifier) {
+				if (raw === self.location) return client.locationProxy;
+				if (raw === self.eval) return client.indirectEval;
+				if (iswindow) {
+					if (raw === self.parent) {
+						return exposeManagedWindow(wrapWindowFor(client, wrappedParent));
+					} else if (raw === self.top) {
+						return exposeManagedWindow(wrapWindowFor(client, wrappedTop));
+					}
+				}
 			}
 		}
 		return identifier;
@@ -223,16 +246,22 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		if (this === self || this === self.document) {
 			return client.locationProxy;
 		}
+		const raw = client.unwrapFacade(this);
+		if (raw !== this && (raw === self || raw === self.document)) {
+			return client.locationProxy;
+		}
 
 		try {
 			const val = this.location;
 			if (val !== null && typeof val === "object") {
-				const locClient = client.box.locations.get(val);
+				const locClient =
+					client.box.locations.get(val) ??
+					client.box.locations.get(client.unwrapFacade(val));
 				if (locClient) return locClient.locationProxy;
 			}
 			return val;
 		} catch (error) {
-			if (sameLocationAccessor(this, "get", error)) return client.locationProxy;
+			if (sameLocationAccessor(raw, "get", error)) return client.locationProxy;
 			throw error;
 		}
 	};
@@ -242,10 +271,16 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 
 			return;
 		}
+		const raw = client.unwrapFacade(this);
+		if (raw !== this && (raw === self || raw === self.document)) {
+			client.url = value;
+
+			return;
+		}
 		try {
 			this.location = value;
 		} catch (error) {
-			if (sameLocationAccessor(this, "set", error)) {
+			if (sameLocationAccessor(raw, "set", error)) {
 				client.url = value;
 
 				return;
@@ -324,10 +359,12 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	// location = "..." can't be rewritten as wrapfn(location) = ..., so instead it is rewritten as
 	// ((t)=>$scramjet$tryset(location,"=",t)?t:(location=t))(...)
 	// it has to be a discrete function because there's always the possibility that "location" is a local variable
-	const trysetFn = function (lhs: any, _op: string, rhs: any) {
-		const targetClient = client.box.locations.get(lhs);
+	const trysetFn = function (lhs: any, op: string, rhs: any) {
+		const targetClient =
+			client.box.locations.get(lhs) ??
+			client.box.locations.get(client.unwrapFacade(lhs));
 		if (targetClient) {
-			targetClient.locationProxy.href = rhs;
+			targetClient.url = op === "+=" ? targetClient.url.href + rhs : rhs;
 			return true;
 		}
 
@@ -381,7 +418,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	// covers cross-realm reflection (`iframe.contentWindow.Object.getOwnPropertyNames(window)`).
 	const objectPrototype = self.Object.prototype;
 	const nullPrototyped = client.box.nullPrototyped;
-	const carriesShimKeys = (target: unknown) =>
+	const carriesShimKeysRaw = (target: unknown) =>
 		target === self ||
 		target === objectPrototype ||
 		((typeof target === "object" || typeof target === "function") &&
@@ -389,6 +426,11 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 			(client.box.globals.has(target as Self) ||
 				client.box.objectPrototypes.has(target) ||
 				nullPrototyped.has(target)));
+	const carriesShimKeys = (target: unknown) => {
+		if (carriesShimKeysRaw(target)) return true;
+		const raw = client.unwrapFacade(target);
+		return raw !== target && carriesShimKeysRaw(raw);
+	};
 
 	const isOwnShimDescriptor = (
 		target: unknown,
@@ -396,14 +438,16 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	): boolean => {
 		if (!isShimKey(key)) return false;
 		if (carriesShimKeys(target)) return true;
+		const unwrapped = client.unwrapFacade(target);
+		const candidate = unwrapped !== target ? unwrapped : target;
 		if (
-			(typeof target !== "object" && typeof target !== "function") ||
-			target === null
+			(typeof candidate !== "object" && typeof candidate !== "function") ||
+			candidate === null
 		) {
 			return false;
 		}
 		try {
-			const desc = Object_getOwnPropertyDescriptor(target, key);
+			const desc = Object_getOwnPropertyDescriptor(candidate, key);
 			if (!desc) return false;
 			if (key === SCRAMJETCLIENT) {
 				return client.box.clients.includes(desc.value);
