@@ -467,6 +467,7 @@ export class Controller {
 					rawDestination: data.destination,
 					method: data.method,
 					mode: data.mode,
+					credentials: data.credentials,
 					referrer: data.referrer,
 					body: data.body,
 					cache: data.cache,

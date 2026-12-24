@@ -3,11 +3,16 @@ import {
 	Array_sort,
 	Object_setPrototypeOf,
 	Reflect_construct,
+	String,
+	String_fromCharCode,
 	String_indexOf,
 	String_split,
 	String_startsWith,
 	String_substring,
 	String_toLowerCase,
+	TextEncoder_encode,
+	_WeakMap,
+	btoa,
 	drain,
 } from "@/shared/snapshot";
 import { carriedHeaderName, uncarriedHeaderName } from "@/shared/headers";
@@ -19,6 +24,20 @@ export const enabled = (client: ScramjetClient, self: Self) =>
 	"XMLHttpRequest" in self;
 
 export default function (client: ScramjetClient) {
+	const xhrAuth = new _WeakMap<
+		XMLHttpRequest,
+		{ header: string | null; pageSetAuth: boolean }
+	>();
+
+	const encodeBasicAuth = (username: string, password: string): string => {
+		const bytes = TextEncoder_encode(`${username}:${password}`);
+		let binary = "";
+		for (let i = 0; i < bytes.length; i++) {
+			binary += String_fromCharCode(bytes[i]);
+		}
+		return "Basic " + btoa(binary);
+	};
+
 	client.Intercept(
 		class extends XMLHttpRequest {
 			@Constructor()
@@ -62,11 +81,12 @@ export default function (client: ScramjetClient) {
 				username?: string | null,
 				password?: string | null,
 			): void {
-				const rewritten = client.rewriteUrl(url);
+				const credentials: RequestCredentials = super.withCredentials
+					? "include"
+					: "same-origin";
+				const rewritten = client.rewriteUrl(url, { credentials });
 
-				if (arguments.length < 3) return super.open(method, rewritten);
-
-				if (isAsync === false) {
+				if (arguments.length >= 3 && isAsync === false) {
 					// not a scramjet limitation: Chromium has removed synchronous XHR
 					// outright, so refusing it here is what the page would see from the
 					// browser anyway. the xhr spec still allows it from a document
@@ -78,7 +98,53 @@ export default function (client: ScramjetClient) {
 					});
 				}
 
-				return super.open(method, rewritten, isAsync, username, password);
+				const hasCreds =
+					(username !== undefined && username !== null) ||
+					(password !== undefined && password !== null);
+				// Never pass username/password to native `super.open`, which would
+				// poison the shared proxy origin's HTTP Basic Auth cache. Apply
+				// Basic Authorization in `send()` only if the page sets none.
+				if (arguments.length < 3) {
+					super.open(method, rewritten);
+				} else {
+					super.open(method, rewritten, isAsync);
+				}
+				xhrAuth.set(this, {
+					header: hasCreds
+						? encodeBasicAuth(
+								username == null ? "" : String(username),
+								password == null ? "" : String(password),
+							)
+						: null,
+					pageSetAuth: false,
+				});
+			}
+
+			@Arguments("ByteString", "ByteString")
+			@Returns("undefined")
+			setRequestHeader(name: string, value: string): void {
+				super.setRequestHeader(name, value);
+				if (String_toLowerCase(String(name)) === "authorization") {
+					const state = xhrAuth.get(this);
+					if (state) state.pageSetAuth = true;
+				}
+			}
+
+			@Arguments("optional (Document or XMLHttpRequestBodyInit)?")
+			@Returns("undefined")
+			send(body?: Document | XMLHttpRequestBodyInit | null): void {
+				const state = xhrAuth.get(this);
+				if (state?.header && !state.pageSetAuth) {
+					const authHeader = state.header;
+					state.header = null;
+					try {
+						super.setRequestHeader("Authorization", authHeader);
+					} catch {
+						// invalid state is native `send()`'s error to throw
+					}
+				}
+				if (arguments.length === 0) return super.send();
+				return super.send(body);
 			}
 
 			@Type("USVString")

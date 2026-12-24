@@ -32,6 +32,7 @@
  * kept in sync with the page.
  */
 import { ScramjetHeaders } from "@/shared";
+import type { CookieStore } from "@/shared/cookie";
 import type { ScramjetFetchParsed } from ".";
 import {
 	Array_isArray,
@@ -42,6 +43,7 @@ import {
 	String,
 	_Map,
 	_Set,
+	_WeakMap,
 } from "@/shared/snapshot";
 
 /**
@@ -83,15 +85,27 @@ function sfList(value: unknown): string | null {
 		.map((entry) =>
 			entry && typeof entry === "object" && "brand" in entry
 				? `${sfString((entry as { brand: string }).brand)};v=${sfString(
-						(entry as { version: string }).version
+						(entry as { version: string }).version,
 					)}`
-				: sfString(String(entry))
+				: sfString(String(entry)),
 		)
 		.join(", ");
 }
 
-/** Which hints each origin has asked for, for as long as this realm lives. */
-const accepted = new _Map<string, _Set<string>>();
+/**
+ * Which hints each origin has asked for, scoped per controller cookie jar so
+ * independent partitions never leak Accept-CH state across one another.
+ */
+const acceptedByJar = new _WeakMap<CookieStore, _Map<string, _Set<string>>>();
+
+function acceptedFor(jar: CookieStore): _Map<string, _Set<string>> {
+	let map = acceptedByJar.get(jar);
+	if (!map) {
+		map = new _Map();
+		acceptedByJar.set(jar, map);
+	}
+	return map;
+}
 
 let values: Record<string, string> | null = null;
 let pending: Promise<void> | null = null;
@@ -177,7 +191,11 @@ export function withoutUaHints(value: string): string {
  * REPLACES the origin's set, including with the empty set -- that is how an
  * origin stops being sent hints.
  */
-export function acceptClientHints(url: URL, headers: ScramjetHeaders) {
+export function acceptClientHints(
+	jar: CookieStore,
+	url: URL,
+	headers: ScramjetHeaders,
+) {
 	const header = headers.get("accept-ch");
 	if (header === null || !hintsReachable(url)) return;
 
@@ -185,9 +203,9 @@ export function acceptClientHints(url: URL, headers: ScramjetHeaders) {
 		header
 			.split(",")
 			.map((token) => token.trim().toLowerCase())
-			.filter((token) => token in HIGH_ENTROPY)
+			.filter((token) => token in HIGH_ENTROPY),
 	);
-	accepted.set(url.origin, wanted);
+	acceptedFor(jar).set(url.origin, wanted);
 }
 
 /**
@@ -227,21 +245,26 @@ export function isTopLevelNavigation(parsed: ScramjetFetchParsed): boolean {
  * navigation, whose document is the `self` its own policy allows, wherever
  * the link to it was.
  */
-export function clientHintsAllowed(parsed: ScramjetFetchParsed): boolean {
+export function clientHintsAllowed(
+	parsed: ScramjetFetchParsed,
+	initiator?: URL,
+): boolean {
 	if (isTopLevelNavigation(parsed)) return true;
+	const origin = parsed.fetchInitiatorOrigin ?? initiator?.origin;
 	// no initiator is one the browser started itself
-	if (!parsed.fetchInitiatorOrigin) return true;
+	if (!origin) return true;
 
-	return parsed.fetchInitiatorOrigin === parsed.url.origin;
+	return origin === parsed.url.origin;
 }
 
 /**
  * The hints this origin has asked for, if they are known yet.
  */
 export function applyClientHints(
+	jar: CookieStore,
 	headers: ScramjetHeaders,
 	url: URL,
-	allowed = true
+	allowed = true,
 ) {
 	if (!hintsReachable(url)) {
 		// not even the low-entropy three, which the browser put on the
@@ -260,7 +283,7 @@ export function applyClientHints(
 
 		return;
 	}
-	const wanted = accepted.get(url.origin);
+	const wanted = acceptedByJar.get(jar)?.get(url.origin);
 	if (!wanted || values === null) return;
 
 	for (const name of wanted) {
@@ -283,7 +306,7 @@ export function applyClientHints(
  */
 export function needsCriticalRestart(
 	responseHeaders: ScramjetHeaders,
-	requestHeaders: ScramjetHeaders
+	requestHeaders: ScramjetHeaders,
 ): boolean {
 	const critical = responseHeaders.get("critical-ch");
 	const accept = responseHeaders.get("accept-ch");

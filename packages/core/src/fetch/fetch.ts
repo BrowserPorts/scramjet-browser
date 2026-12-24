@@ -35,10 +35,17 @@ import {
 	rewriteRequestHeaders,
 	attachCarriedHeaders,
 	rewriteResponseHeaders,
+	shouldSendCredentials,
 	worstFetchSite,
-	registrableDomain,
 } from "./headers";
-import { Error, Object_keys, _URL } from "@/shared/snapshot";
+import { isSchemefulSameSite } from "@/shared/domain";
+import {
+	Error,
+	Object_keys,
+	String_startsWith,
+	TypeError,
+	_URL,
+} from "@/shared/snapshot";
 import {
 	acceptClientHints,
 	hintsReachable,
@@ -163,7 +170,7 @@ export async function doHandleFetch(
 	// its first navigation this way.
 	if (isTopLevelNavigation(parsed) && hintsReachable(parsed.url)) {
 		const first = ScramjetHeaders.fromRawHeaders(response.rawHeaders);
-		acceptClientHints(parsed.url, first);
+		acceptClientHints(handler.context.cookieJar, parsed.url, first);
 		if (
 			(request.method === "GET" || request.method === "HEAD") &&
 			needsCriticalRestart(first, newheaders)
@@ -179,6 +186,7 @@ export async function doHandleFetch(
 			newheaders = await rewriteRequestHeaders(request, handler, parsed);
 			response = await doNetworkFetch(handler, request, parsed, newheaders);
 			acceptClientHints(
+				handler.context.cookieJar,
 				parsed.url,
 				ScramjetHeaders.fromRawHeaders(response.rawHeaders),
 			);
@@ -201,65 +209,103 @@ export async function doHandleFetch(
 		response.rawHeaders,
 	);
 
-	if (isRedirect(response)) {
-		const location = new _URL(responseHeaders.get("location"));
+	const rawLocation = responseHeaders.get("location");
+	const hasUsableRedirect =
+		isRedirect(response) &&
+		rawLocation !== null &&
+		rawLocation !== "" &&
+		_URL.canParse(rawLocation);
 
-		// the initiator never changes through a redirect chain, and is handed on
-		// as `$io` for the hops where the browser no longer says who it was
-		const initiatorOriginUrl = resolveFetchInitiatorUrl(
-			request,
-			parsed,
-			handler,
-		);
+	if (hasUsableRedirect) {
+		const location = new _URL(rawLocation);
 
-		// Cross-site redirect poisoning (SameSite): if this hop was cross-site, or a
-		// previous hop already was, propagate the flag so the final destination
-		// enforces cross-site SameSite restrictions.
-		const crossSiteRedirect =
-			parsed.crossSiteRedirect ||
-			(!!initiatorOriginUrl &&
-				registrableDomain(initiatorOriginUrl.hostname) !==
-					registrableDomain(parsed.url.hostname));
-
-		// Sec-Fetch-Site chain state: combine the worst classification seen so
-		// far with the relation between the initiator and *this* hop's URL.
-		// Once "cross-site" appears, it sticks for the rest of the chain.
-		let propagatedFetchSite: "same-site" | "cross-site" | undefined;
-		if (initiatorOriginUrl) {
-			const hopSite = computeFetchSite(initiatorOriginUrl, parsed.url);
-			const propagated = parsed.fetchSiteState
-				? worstFetchSite(parsed.fetchSiteState, hopSite)
-				: hopSite;
-			if (propagated !== "same-origin" && propagated !== "none") {
-				propagatedFetchSite = propagated;
-			}
-		}
-
-		// the browser follows the redirect with the whole referrer, since in the
-		// proxy's URL space it has not left the origin. hand on the one this hop
-		// actually sent, which is all the next hop may start from
-		location.searchParams.set(QP.referrerSource, parsed.referrer ?? "");
-		if (isDocument(parsed)) {
-			location.searchParams.set(
-				QP.referrerPolicy,
-				parsed.initialReferrerPolicy ?? request.rawReferrerPolicy ?? "",
+		if (String_startsWith(location.href, handler.context.prefix.href)) {
+			// the initiator never changes through a redirect chain, and is handed on
+			// as `$io` for the hops where the browser no longer says who it was
+			const initiatorOriginUrl = resolveFetchInitiatorUrl(
+				request,
+				parsed,
+				handler,
 			);
+
+			// Cross-site redirect poisoning (SameSite): if this hop was cross-site, or a
+			// previous hop already was, propagate the flag so the final destination
+			// enforces cross-site SameSite restrictions.
+			const crossSiteRedirect =
+				parsed.crossSiteRedirect ||
+				(!!initiatorOriginUrl &&
+					!isSchemefulSameSite(initiatorOriginUrl, parsed.url));
+
+			// Fetch spec tainted-origin flag: set when a cross-origin request
+			// redirects to yet another origin (initiator != current && next != current).
+			let nextTargetOrigin: string | null = null;
+			try {
+				const strippedNext = new _URL(location.href);
+				strippedNext.search = "";
+				strippedNext.hash = "";
+				nextTargetOrigin = new _URL(unrewriteUrl(strippedNext, handler.context))
+					.origin;
+			} catch {
+				nextTargetOrigin = null;
+			}
+			const redirectTainted =
+				parsed.redirectTainted ||
+				(!!initiatorOriginUrl &&
+					initiatorOriginUrl.origin !== parsed.url.origin &&
+					nextTargetOrigin !== null &&
+					nextTargetOrigin !== parsed.url.origin);
+
+			// Sec-Fetch-Site chain state: combine the worst classification seen so
+			// far with the relation between the initiator and *this* hop's URL.
+			// Once "cross-site" appears, it sticks for the rest of the chain.
+			let propagatedFetchSite: "same-site" | "cross-site" | undefined;
+			if (initiatorOriginUrl) {
+				const hopSite = computeFetchSite(initiatorOriginUrl, parsed.url);
+				const propagated = parsed.fetchSiteState
+					? worstFetchSite(parsed.fetchSiteState, hopSite)
+					: hopSite;
+				if (propagated !== "same-origin" && propagated !== "none") {
+					propagatedFetchSite = propagated;
+				}
+			}
+
+			// the browser follows the redirect with the whole referrer, since in the
+			// proxy's URL space it has not left the origin. hand on the one this hop
+			// actually sent, which is all the next hop may start from
+			location.searchParams.set(QP.referrerSource, parsed.referrer ?? "");
+			if (isDocument(parsed)) {
+				location.searchParams.set(
+					QP.referrerPolicy,
+					parsed.initialReferrerPolicy ?? request.rawReferrerPolicy ?? "",
+				);
+			}
+			if (crossSiteRedirect)
+				location.searchParams.set(QP.crossSiteRedirect, "1");
+			if (redirectTainted) location.searchParams.set(QP.redirectTainted, "1");
+			if (parsed.opaqueInitiator)
+				location.searchParams.set(QP.opaqueInitiator, "1");
+			if (parsed.fetchMode)
+				location.searchParams.set(QP.mode, parsed.fetchMode);
+			if (parsed.fetchCredentials)
+				location.searchParams.set(QP.credentials, parsed.fetchCredentials);
+
+			if (propagatedFetchSite)
+				location.searchParams.set(QP.fetchSite, propagatedFetchSite);
+			if (initiatorOriginUrl)
+				location.searchParams.set(
+					QP.initiatorOrigin,
+					initiatorOriginUrl.origin,
+				);
+			if (parsed.isModule) location.searchParams.set(QP.isModule, "module");
+			// a frame is still a frame after its redirect
+			if (parsed.isIframe) location.searchParams.set(QP.isIframe, "1");
+
+			responseHeaders.set("location", location.href);
 		}
-		if (crossSiteRedirect) location.searchParams.set(QP.crossSiteRedirect, "1");
-
-		if (propagatedFetchSite)
-			location.searchParams.set(QP.fetchSite, propagatedFetchSite);
-		if (initiatorOriginUrl)
-			location.searchParams.set(QP.initiatorOrigin, initiatorOriginUrl.origin);
-		if (parsed.isModule) location.searchParams.set(QP.isModule, "module");
-		// a frame is still a frame after its redirect
-		if (parsed.isIframe) location.searchParams.set(QP.isIframe, "1");
-
-		responseHeaders.set("location", location.href);
 	}
 
 	const documentPolicy = realmDocumentPolicy(handler, parsed);
-	if (response.body && !isRedirect(response)) {
+	if (response.body && !hasUsableRedirect) {
 		responseBody = await rewriteBody(
 			handler,
 			request,
@@ -455,6 +501,10 @@ async function handleCookies(
 	rawHeaders: RawHeaders,
 	status: number,
 ) {
+	const initiator = resolveFetchInitiatorUrl(request, parsed, handler);
+	if (!shouldSendCredentials(request, parsed, initiator)) {
+		return;
+	}
 	const values: string[] = [];
 	const cookies = [];
 

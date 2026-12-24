@@ -1,8 +1,7 @@
 import { ScramjetClient } from "@client/index";
-import { Arguments, Returns } from "@client/webidl";
+import { Arguments, Returns, Type } from "@client/webidl";
 import {
-	Object_create,
-	Object_defineProperties,
+	Promise_reject,
 	Reflect_apply,
 	String,
 	String_startsWith,
@@ -15,8 +14,24 @@ export const enabled = (_client: ScramjetClient, self: Self) =>
 
 export default function (client: ScramjetClient, self: Self) {
 	const prefix = () => `${client.scopeOrigin}@`;
-	const LockProto =
-		typeof self.Lock === "function" ? self.Lock.prototype : null;
+
+	if ("Lock" in self) {
+		client.Intercept(
+			class extends Lock {
+				@Type("DOMString")
+				get name(): string {
+					const realName = super.name;
+					const mapped = client.box.lockNames.get(this);
+					if (mapped !== undefined) return mapped;
+					const scope = prefix();
+					if (String_startsWith(realName, scope)) {
+						return String_substring(realName, scope.length);
+					}
+					return realName;
+				}
+			},
+		);
+	}
 
 	client.Intercept(
 		class extends LockManager {
@@ -29,40 +44,24 @@ export default function (client: ScramjetClient, self: Self) {
 				if (args.length < 2) {
 					return Reflect_apply(super.request, this, args) as Promise<any>;
 				}
-				const scopedName = prefix() + String(args[0]);
+				const rawName = String(args[0]);
+				if (String_startsWith(rawName, "-")) {
+					// Brand-check via native `query()` before rejecting with NotSupportedError.
+					void new client.native.LockManager(this).query().catch(() => {});
+					return Promise_reject(
+						client.errors.domException("NotSupportedError", {
+							execute: "request",
+							on: "LockManager",
+							detail: "Names cannot start with '-'.",
+						}),
+					);
+				}
+				const scopedName = prefix() + rawName;
 				const wrapCallback = (cb: unknown) => {
 					if (typeof cb !== "function") return cb;
 					return (lock: Lock | null) => {
 						if (lock && typeof lock === "object") {
-							const realName = lock.name;
-							const scope = prefix();
-							if (
-								typeof realName === "string" &&
-								String_startsWith(realName, scope)
-							) {
-								const unprefixed = String_substring(realName, scope.length);
-								const mode = lock.mode;
-								if (LockProto) {
-									const wrappedLock = Object_create(LockProto) as Lock;
-									Object_defineProperties(wrappedLock, {
-										name: {
-											value: unprefixed,
-											enumerable: true,
-											configurable: true,
-										},
-										mode: {
-											value: mode,
-											enumerable: true,
-											configurable: true,
-										},
-									});
-									return cb(wrappedLock);
-								}
-								return cb({
-									name: unprefixed,
-									mode,
-								} as Lock);
-							}
+							client.box.lockNames.set(lock, rawName);
 						}
 						return cb(lock);
 					};

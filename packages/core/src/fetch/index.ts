@@ -31,6 +31,7 @@ export interface ScramjetFetchRequest {
 	// use parsed.destination instead
 	rawDestination: RequestDestination;
 	mode: RequestMode;
+	credentials?: RequestCredentials;
 	referrer: string;
 	method: string;
 	body: BodyType | null;
@@ -62,6 +63,10 @@ export interface ScramjetFetchParsed {
 	referrer?: string | null;
 	hadExtraParams: boolean;
 	crossSiteRedirect: boolean;
+	/** True when a redirect crossed origins after already crossing from initiator (Origin: null). */
+	redirectTainted?: boolean;
+	/** True when the request was initiated by an opaque sandboxed document (Origin: null). */
+	opaqueInitiator?: boolean;
 
 	// track the worst case Sec-Fetch-Site classification through redirects
 	fetchSiteState?: "same-origin" | "same-site" | "cross-site";
@@ -72,6 +77,8 @@ export interface ScramjetFetchParsed {
 	/** The `$ro` the request was stamped with, see `URLMeta.initiatorOrigin`. */
 	fetchReferrerOrigin?: string;
 
+	// explicit credentials mode stamped by fetch/XHR/beacon/worker
+	fetchCredentials?: RequestCredentials;
 	// was the request made with credentials=include?
 	fetchCredentialsInclude?: boolean;
 

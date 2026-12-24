@@ -1,11 +1,5 @@
 import { identityName } from "@/runtime-identity";
-import {
-	Object_entries,
-	Object_keys,
-	_Set,
-	_URL,
-	Error,
-} from "@/shared/snapshot";
+import { Object_keys, _Set, _URL, Error } from "@/shared/snapshot";
 import { unrewriteUrl, URLMeta } from "@rewriters/url";
 import {
 	ScramjetFetchHandler,
@@ -27,6 +21,8 @@ export const QP = {
 	referrerOrigin: identityName("$ro"),
 	fetchSite: identityName("$fs"),
 	crossSiteRedirect: identityName("$csr"),
+	redirectTainted: identityName("$rt"),
+	opaqueInitiator: identityName("$oi"),
 	fakeDataURL: identityName("$fakedataurl"),
 } as const;
 
@@ -187,6 +183,12 @@ export function parseRequest(
 	)
 		? (params.mode as RequestMode)
 		: undefined;
+	const fetchCredentials =
+		params.credentials === "omit" ||
+		params.credentials === "same-origin" ||
+		params.credentials === "include"
+			? (params.credentials as RequestCredentials)
+			: undefined;
 	const requestedDestination = params.destination as
 		| RequestDestination
 		| undefined;
@@ -258,11 +260,13 @@ export function parseRequest(
 		initialReferrerPolicy: params.referrerPolicy,
 		hadExtraParams,
 		crossSiteRedirect: params.crossSiteRedirect === "1",
+		redirectTainted: params.redirectTainted === "1",
+		opaqueInitiator: params.opaqueInitiator === "1",
 		fetchSiteState,
 		fetchInitiatorOrigin: params.initiatorOrigin || undefined,
 		fetchReferrerOrigin: params.referrerOrigin || undefined,
-		// TODO: should really just be a boolean
-		fetchCredentialsInclude: params.credentials === "include",
+		fetchCredentials,
+		fetchCredentialsInclude: fetchCredentials === "include",
 		fetchMode,
 		destination,
 		isIframe: params.isIframe === "1",

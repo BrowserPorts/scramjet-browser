@@ -1,14 +1,14 @@
 import { ScramjetClient, type Trap } from "@client/index";
-import { Arguments, Returns, Type } from "@client/webidl";
+import { Arguments, Constructor, Returns, Type } from "@client/webidl";
 import {
+	Object_create,
 	Object_getPrototypeOf,
+	Object_hasOwn,
 	Object_keys,
-	Reflect_defineProperty,
-	Reflect_deleteProperty,
+	Reflect_apply,
 	Reflect_get,
 	Reflect_getOwnPropertyDescriptor,
 	Reflect_ownKeys,
-	Reflect_set,
 	String_startsWith,
 	String_substring,
 	_Set,
@@ -78,73 +78,75 @@ export default function (client: ScramjetClient, self: Self) {
 	// not a Storage still reaches the native and still gets its "Illegal
 	// invocation". The lint rule only recognises a literal `this`, so it cannot
 	// see a receiver that went through a helper - hence a disable per member.
-	client.Intercept(class extends Storage {
-		@Type("unsigned long")
-		// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
-		get length(): number {
-			const area = areaOf(this);
-			// reached on every path, so a receiver that is not a Storage gets
-			// the native's own "Illegal invocation" rather than a count
-			void new client.native.Storage(area).length;
+	client.Intercept(
+		class extends Storage {
+			@Type("unsigned long")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
+			get length(): number {
+				const area = areaOf(this);
+				// reached on every path, so a receiver that is not a Storage gets
+				// the native's own "Illegal invocation" rather than a count
+				void new client.native.Storage(area).length;
 
-			return scopedKeys(area).length;
-		}
-
-		@Arguments("unsigned long")
-		@Returns("DOMString?")
-		// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
-		key(index: number): string | null {
-			const area = areaOf(this);
-			// before the range test rather than inside it: a receiver that is
-			// not a Storage owes the native's "Illegal invocation" whatever the
-			// index is. Gated on the out-of-range branch,
-			// `key.call({ "https://a.example@x": 1 }, 0)` answered "x"
-			void new client.native.Storage(area).length;
-
-			// the *name*, not the value, and with the namespace taken off -
-			// this is what a page iterating `localStorage.key(i)` and feeding
-			// the result back to `getItem` needs. Out of range is null
-			const keys = scopedKeys(area);
-			if (index < 0 || index >= keys.length) return null;
-
-			return String_substring(keys[index], prefix().length);
-		}
-
-		@Arguments("DOMString")
-		@Returns("DOMString?")
-		// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
-		getItem(key: string): string | null {
-			return new client.native.Storage(areaOf(this)).getItem(prefix() + key);
-		}
-
-		@Arguments("DOMString", "DOMString")
-		@Returns("undefined")
-		// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
-		setItem(key: string, value: string): void {
-			new client.native.Storage(areaOf(this)).setItem(prefix() + key, value);
-		}
-
-		@Arguments("DOMString")
-		@Returns("undefined")
-		// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
-		removeItem(key: string): void {
-			new client.native.Storage(areaOf(this)).removeItem(prefix() + key);
-		}
-
-		@Arguments()
-		@Returns("undefined")
-		// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
-		clear(): void {
-			const area = areaOf(this);
-			const nArea = new client.native.Storage(area);
-
-			// this site's entries only, never the whole area. `Object_keys`
-			// snapshots, so removing while iterating is safe
-			for (const key of drain(scopedKeys(area))) {
-				nArea.removeItem(key);
+				return scopedKeys(area).length;
 			}
-		}
-	});
+
+			@Arguments("unsigned long")
+			@Returns("DOMString?")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
+			key(index: number): string | null {
+				const area = areaOf(this);
+				// before the range test rather than inside it: a receiver that is
+				// not a Storage owes the native's "Illegal invocation" whatever the
+				// index is. Gated on the out-of-range branch,
+				// `key.call({ "https://a.example@x": 1 }, 0)` answered "x"
+				void new client.native.Storage(area).length;
+
+				// the *name*, not the value, and with the namespace taken off -
+				// this is what a page iterating `localStorage.key(i)` and feeding
+				// the result back to `getItem` needs. Out of range is null
+				const keys = scopedKeys(area);
+				if (index < 0 || index >= keys.length) return null;
+
+				return String_substring(keys[index], prefix().length);
+			}
+
+			@Arguments("DOMString")
+			@Returns("DOMString?")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
+			getItem(key: string): string | null {
+				return new client.native.Storage(areaOf(this)).getItem(prefix() + key);
+			}
+
+			@Arguments("DOMString", "DOMString")
+			@Returns("undefined")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
+			setItem(key: string, value: string): void {
+				new client.native.Storage(areaOf(this)).setItem(prefix() + key, value);
+			}
+
+			@Arguments("DOMString")
+			@Returns("undefined")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
+			removeItem(key: string): void {
+				new client.native.Storage(areaOf(this)).removeItem(prefix() + key);
+			}
+
+			@Arguments()
+			@Returns("undefined")
+			// eslint-disable-next-line scramjet-core/intercept-brand-check -- reaches the native through `areaOf(this)`
+			clear(): void {
+				const area = areaOf(this);
+				const nArea = new client.native.Storage(area);
+
+				// this site's entries only, never the whole area. `Object_keys`
+				// snapshots, so removing while iterating is safe
+				for (const key of drain(scopedKeys(area))) {
+					nArea.removeItem(key);
+				}
+			}
+		},
+	);
 
 	/**
 	 * Whether `prop` is a member of the interface rather than a stored item.
@@ -172,102 +174,153 @@ export default function (client: ScramjetClient, self: Self) {
 	const item = (area: Storage, prop: string): string | null =>
 		new client.native.Storage(area).getItem(prefix() + prop);
 
-	/**
-	 * The named-property half of `Storage`, which has no prototype member to
-	 * intercept: `localStorage.foo` is the item "foo".
-	 */
-	const handler: ProxyHandler<Storage> = {
-		get(target, prop) {
-			if (isMember(prop)) return Reflect_get(target, prop);
+	const makeHandler = (): ProxyHandler<Storage> => {
+		// Per-wrapper own-property overrides for member/symbol keys so writing
+		// e.g. `localStorage.getItem = 123` stays isolated to this site instead of
+		// mutating the shared native Storage instance across origins.
+		const overrides: Record<PropertyKey, PropertyDescriptor> =
+			Object_create(null);
 
-			// undefined, not null: a named property that is not there is
-			// absent, and `getItem`'s null is `getItem`'s alone.
-			// `localStorage.nope` answered null where a browser answers
-			// undefined, so `?? fallback` and `=== undefined` both misread it
-			const value = item(target, prop as string);
+		return {
+			get(target, prop, receiver) {
+				if (isMember(prop)) {
+					if (Object_hasOwn(overrides, prop)) {
+						const desc = overrides[prop];
+						if (desc.get) return Reflect_apply(desc.get, receiver, []);
+						return desc.value;
+					}
+					return Reflect_get(target, prop);
+				}
 
-			return value === null ? undefined : value;
-		},
+				const value = item(target, prop as string);
+				return value === null ? undefined : value;
+			},
 
-		set(target, prop, value) {
-			if (isMember(prop)) return Reflect_set(target, prop, value);
+			set(target, prop, value, receiver) {
+				if (isMember(prop)) {
+					if (Object_hasOwn(overrides, prop)) {
+						const desc = overrides[prop];
+						if (desc.set) {
+							Reflect_apply(desc.set, receiver, [value]);
+							return true;
+						}
+						if (desc.get || desc.writable === false) return false;
+						desc.value = value;
+						return true;
+					}
+					overrides[prop] = {
+						value,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					};
+					return true;
+				}
 
-			new client.native.Storage(target).setItem(
-				prefix() + (prop as string),
-				value
-			);
+				new client.native.Storage(target).setItem(
+					prefix() + (prop as string),
+					value,
+				);
 
-			return true;
-		},
+				return true;
+			},
 
-		has(target, prop) {
-			if (isMember(prop)) return prop in target;
+			has(target, prop) {
+				if (isMember(prop)) {
+					return Object_hasOwn(overrides, prop) || prop in target;
+				}
 
-			return item(target, prop as string) !== null;
-		},
+				return item(target, prop as string) !== null;
+			},
 
-		deleteProperty(target, prop) {
-			// `Storage` has a deleter, so `delete localStorage.x` removes the
-			// item. Without this the delete went to the *unscoped* key, which
-			// never exists, so it answered true and removed nothing
-			if (isMember(prop)) return Reflect_deleteProperty(target, prop);
+			deleteProperty(target, prop) {
+				if (isMember(prop)) {
+					delete overrides[prop];
+					return true;
+				}
 
-			new client.native.Storage(target).removeItem(prefix() + (prop as string));
+				new client.native.Storage(target).removeItem(
+					prefix() + (prop as string),
+				);
 
-			return true;
-		},
+				return true;
+			},
 
-		ownKeys(target) {
-			const scope = prefix();
-			const keys: string[] = [];
-			const own = Reflect_ownKeys(target);
+			ownKeys(target) {
+				const scope = prefix();
+				const keys: (string | symbol)[] = [];
+				const seen = new _Set<string | symbol>();
+				const own = Reflect_ownKeys(target);
 
-			for (const key of drain(own)) {
-				if (typeof key !== "string" || !String_startsWith(key, scope)) continue;
-				keys[keys.length] = String_substring(key, scope.length);
-			}
+				for (const key of drain(own)) {
+					if (typeof key !== "string" || !String_startsWith(key, scope))
+						continue;
+					const logical = String_substring(key, scope.length);
+					seen.add(logical);
+					keys[keys.length] = logical;
+				}
+				for (const key of drain(Reflect_ownKeys(overrides))) {
+					if (!seen.has(key)) keys[keys.length] = key;
+				}
 
-			return keys;
-		},
+				return keys;
+			},
 
-		getOwnPropertyDescriptor(target, property) {
-			if (isMember(property)) {
-				return Reflect_getOwnPropertyDescriptor(target, property);
-			}
+			getOwnPropertyDescriptor(target, property) {
+				if (isMember(property)) {
+					if (Object_hasOwn(overrides, property)) {
+						return overrides[property];
+					}
+					return Reflect_getOwnPropertyDescriptor(target, property);
+				}
 
-			const value = item(target, property as string);
-			if (value === null) return undefined;
+				const value = item(target, property as string);
+				if (value === null) return undefined;
 
-			return {
-				value,
-				enumerable: true,
-				configurable: true,
-				writable: true,
-			};
-		},
+				return {
+					value,
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				};
+			},
 
-		defineProperty(target, property, attributes) {
-			// a member name (or a symbol) is not a named property, so it takes
-			// the ordinary definition
-			if (isMember(property)) {
-				return Reflect_defineProperty(target, property, attributes);
-			}
+			defineProperty(target, property, attributes) {
+				if (isMember(property)) {
+					// Proxy invariant: target does not hold this own property, so
+					// non-configurable definitions must be rejected or stored configurable.
+					if (attributes.configurable === false) return false;
+					const prev = Object_hasOwn(overrides, property)
+						? overrides[property]
+						: undefined;
+					if ("get" in attributes || "set" in attributes) {
+						overrides[property] = {
+							get: "get" in attributes ? attributes.get : prev?.get,
+							set: "set" in attributes ? attributes.set : prev?.set,
+							enumerable: attributes.enumerable ?? prev?.enumerable ?? false,
+							configurable: true,
+						};
+					} else {
+						overrides[property] = {
+							value: "value" in attributes ? attributes.value : prev?.value,
+							writable: attributes.writable ?? prev?.writable ?? false,
+							enumerable: attributes.enumerable ?? prev?.enumerable ?? false,
+							configurable: true,
+						};
+					}
+					return true;
+				}
 
-			// https://webidl.spec.whatwg.org/#legacy-platform-object-defineownproperty
-			// - a named property setter takes data descriptors only and
-			// refuses an accessor, which is a false here and so a TypeError
-			// out of `Object.defineProperty`. Falling through to
-			// `Reflect_defineProperty` installed a real getter on the area
-			// every proxied site shares
-			if (!("value" in attributes)) return false;
+				if (!("value" in attributes)) return false;
 
-			new client.native.Storage(target).setItem(
-				prefix() + (property as string),
-				attributes.value
-			);
+				new client.native.Storage(target).setItem(
+					prefix() + (property as string),
+					attributes.value,
+				);
 
-			return true;
-		},
+				return true;
+			},
+		};
 	};
 
 	/**
@@ -282,12 +335,13 @@ export default function (client: ScramjetClient, self: Self) {
 		const existing = wrappers.get(area);
 		if (existing) return existing;
 
-		const proxy = new Proxy(area, handler);
+		const proxy = new Proxy(area, makeHandler());
 		wrappers.set(area, proxy);
 		client.box.unproxy.set(proxy, area);
 
 		return proxy;
 	};
+	client.box.storageWrappers.set(client, wrap);
 
 	// Through `Trap`, not `delete self.localStorage` followed by an assignment:
 	// the attribute stays a readonly accessor rather than becoming a data
@@ -301,4 +355,93 @@ export default function (client: ScramjetClient, self: Self) {
 	};
 	client.Trap("localStorage", trap);
 	client.Trap("sessionStorage", trap);
+
+	// `e.storageArea` and `window.localStorage`/`sessionStorage` are Proxy
+	// wrappers, which fail the native StorageEvent constructor's WebIDL Storage
+	// brand check unless unwrapped back to the real Storage area.
+	if ("StorageEvent" in self) {
+		client.Intercept(
+			class extends StorageEvent {
+				@Constructor("DOMString", "optional any")
+				static konstructor(type: string, eventInitDict?: StorageEventInit) {
+					if (
+						eventInitDict !== undefined &&
+						eventInitDict !== null &&
+						(typeof eventInitDict === "object" ||
+							typeof eventInitDict === "function")
+					) {
+						const rawArea = Reflect_get(
+							eventInitDict,
+							"storageArea",
+							eventInitDict,
+						);
+						const unwrapped =
+							rawArea && typeof rawArea === "object"
+								? areaOf(rawArea)
+								: rawArea;
+						if (unwrapped !== rawArea) {
+							// Proxy view preserves inherited getters when constructing from
+							// an existing StorageEvent (e.g. `new StorageEvent("storage", e)`).
+							const view = new Proxy(Object_create(null), {
+								get: (_, key) =>
+									key === "storageArea"
+										? unwrapped
+										: Reflect_get(eventInitDict, key, eventInitDict),
+							}) as StorageEventInit;
+							return new this(type, view);
+						}
+					}
+					return arguments.length < 2
+						? new this(type)
+						: new this(type, eventInitDict);
+				}
+
+				@Type("Storage?")
+				// eslint-disable-next-line scramjet-core/intercept-brand-check -- brand-checked via native StorageEvent getter after stand-in unwrap
+				get storageArea(): Storage | null {
+					const target = (client.box.standIns.get(this) ??
+						this) as StorageEvent;
+					const area = new client.native.StorageEvent(target).storageArea;
+					return area ? wrap(area) : area;
+				}
+
+				@Arguments(
+					"DOMString",
+					"optional boolean",
+					"optional boolean",
+					"optional DOMString?",
+					"optional DOMString?",
+					"optional DOMString?",
+					"optional USVString?",
+					"optional any",
+				)
+				@Returns("undefined")
+				initStorageEvent(
+					type: string,
+					bubbles?: boolean,
+					cancelable?: boolean,
+					key?: string | null,
+					oldValue?: string | null,
+					newValue?: string | null,
+					url?: string | null,
+					storageArea?: Storage | null,
+				): void {
+					const unwrapped =
+						storageArea && typeof storageArea === "object"
+							? areaOf(storageArea)
+							: storageArea;
+					super.initStorageEvent(
+						type,
+						bubbles,
+						cancelable,
+						key,
+						oldValue,
+						newValue,
+						url,
+						unwrapped,
+					);
+				}
+			},
+		);
+	}
 }

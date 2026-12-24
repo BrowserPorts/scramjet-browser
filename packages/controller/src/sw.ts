@@ -308,6 +308,7 @@ export async function route(event: FetchEvent): Promise<Response> {
 				rawReferrerPolicy: event.request.referrerPolicy,
 				destination: event.request.destination,
 				mode: event.request.mode,
+				credentials: event.request.credentials,
 				referrer: event.request.referrer,
 				method: event.request.method,
 				body: requestBody,

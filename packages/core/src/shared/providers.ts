@@ -32,7 +32,7 @@ export interface ScramjetProviders {
 	rewriteCssUrls?(
 		source: string,
 		rewrite: (url: string, kind?: "url" | "import") => string,
-		kind?: "stylesheet" | "declarations" | "value"
+		kind?: "stylesheet" | "declarations" | "value",
 	): string;
 
 	/**
@@ -57,8 +57,14 @@ export interface ScramjetProviders {
 		/** the body of an event handler content attribute, not a whole script */
 		functionBody?: boolean,
 		/** what the handler body runs first, see `eventHandlerPrelude` */
-		handlerPrelude?: string
+		handlerPrelude?: string,
 	): string | Uint8Array;
+
+	/** Registrable domain (eTLD+1) resolver backed by the Public Suffix List. */
+	registrableDomain?(hostname: string): string;
+
+	/** Public Suffix List check for cookie Domain validation. */
+	isPublicSuffix?(domain: string): boolean;
 }
 
 let active: ScramjetProviders = {};
@@ -68,7 +74,7 @@ let active: ScramjetProviders = {};
  * effect. Call it before the behavior it replaces is first used.
  */
 export function registerProviders(
-	replacements: Partial<ScramjetProviders>
+	replacements: Partial<ScramjetProviders>,
 ): void {
 	active = { ...active, ...replacements };
 }

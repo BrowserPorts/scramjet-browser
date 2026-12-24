@@ -1,41 +1,52 @@
 import { rewriteBlob, unrewriteBlob } from "@rewriters/url";
 import { ScramjetClient } from "@client/index";
-import { String_startsWith } from "@/shared/snapshot";
+import {
+	String_indexOf,
+	String_startsWith,
+	String_substring,
+} from "@/shared/snapshot";
 import { Arguments, Returns } from "@client/webidl";
 
-export default function (client: ScramjetClient) {
-	client.Intercept(class extends URL {
-		@Arguments("(Blob or MediaSource)")
-		@Returns("DOMString")
-		static createObjectURL(obj: Blob | MediaSource): string {
-			const url = super.createObjectURL(obj);
-			if (!String_startsWith(url, "blob:")) return url;
+export default function (client: ScramjetClient, self: Self) {
+	const nativeSetTimeout = new client.native.window(self).setTimeout;
 
-			return rewriteBlob(url, client.context, client.meta);
-		}
+	client.Intercept(
+		class extends URL {
+			@Arguments("(Blob or MediaSource)")
+			@Returns("DOMString")
+			static createObjectURL(obj: Blob | MediaSource): string {
+				const url = super.createObjectURL(obj);
+				if (!String_startsWith(url, "blob:")) return url;
 
-		@Arguments("DOMString")
-		@Returns("undefined")
-		static revokeObjectURL(url: string): void {
-			// natively this never throws: anything that is not one of this
-			// page's blob URLs is ignored
-			let real = url;
-			if (String_startsWith(url, "blob:")) {
-				try {
-					real = unrewriteBlob(url, client.context, client.meta);
-				} catch {
-					// not a URL after "blob:", which the native ignores too
-				}
+				return rewriteBlob(url, client.context, client.meta);
 			}
 
-			// scramjet rewrites blob urls to pass through the service worker first
-			// this is neccesary if rewrites need to be applied to the blob
-			// the issue is that if you call revokeObjectURL immediately after using the blob
-			// the service worker will not have had time to download the blob
-			// for some reason this is not an issue natively
-			// simple delay is enough
-			// TODO: find a way to make this not necessary
-			setTimeout(() => super.revokeObjectURL(real), 1000);
-		}
-	});
+			@Arguments("DOMString")
+			@Returns("undefined")
+			static revokeObjectURL(url: string): void {
+				// natively this never throws: anything that is not one of this
+				// page's blob URLs is ignored
+				let real = url;
+				let revokedKey: string | null = null;
+				if (String_startsWith(url, "blob:")) {
+					const hash = String_indexOf(url, "#");
+					revokedKey = hash === -1 ? url : String_substring(url, 0, hash);
+					client.box.revokedBlobs.add(revokedKey);
+					try {
+						real = unrewriteBlob(url, client.context, client.meta);
+					} catch {
+						// not a URL after "blob:", which the native ignores too
+					}
+				}
+
+				// Delay native revocation briefly so in-flight SW fetches complete,
+				// while rejecting new string fetches immediately via `revokedBlobs`.
+				const keyToClear = revokedKey;
+				nativeSetTimeout(() => {
+					if (keyToClear !== null) client.box.revokedBlobs.delete(keyToClear);
+					super.revokeObjectURL(real);
+				}, 1000);
+			}
+		},
+	);
 }

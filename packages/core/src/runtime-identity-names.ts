@@ -16,10 +16,12 @@ export const IDENTITY_NAMES = [
 	"$io",
 	"$mode",
 	"$module",
+	"$oi",
 	"$pf",
 	"$rfp",
 	"$rfs",
 	"$ro",
+	"$rt",
 	"$tf",
 	// the bundles' globals
 	"$scramjet",

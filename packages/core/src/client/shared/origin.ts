@@ -1,8 +1,10 @@
 import { GlobalScope, ScramjetClient } from "@client/index";
 import { Type } from "@client/webidl";
 import {
+	Navigator_userAgentData,
 	Object_defineProperty,
 	Object_getOwnPropertyDescriptor,
+	String_indexOf,
 	String_split,
 	String_toLowerCase,
 	String_trim,
@@ -22,12 +24,37 @@ function hasIsolatingCoop(client: ScramjetClient): boolean {
 	return coop === "same-origin" || coop === "same-origin-plus-coep";
 }
 
+function engineSupportsCredentialless(client: ScramjetClient): boolean {
+	// Chromium supports COEP: credentialless (and exposes userAgentData).
+	if (Navigator_userAgentData !== undefined) return true;
+	// Gecko/Firefox supports COEP: credentialless; Safari/WebKit does not.
+	try {
+		const nav = new client.native.window(client.global).navigator;
+		const ua =
+			"window" in client.global
+				? new client.native.Navigator(nav).userAgent
+				: new client.native.WorkerNavigator(nav).userAgent;
+		if (
+			typeof ua === "string" &&
+			String_indexOf(ua, "Gecko/") !== -1 &&
+			String_indexOf(ua, "like Gecko") === -1
+		) {
+			return true;
+		}
+	} catch {
+		// fall through
+	}
+	return false;
+}
+
 function hasIsolatingCoep(client: ScramjetClient): boolean {
 	const coep = headerDirective(
 		client.initHeaders?.get("cross-origin-embedder-policy"),
 	);
 
-	return coep === "require-corp" || coep === "credentialless";
+	if (coep === "require-corp") return true;
+	if (coep === "credentialless") return engineSupportsCredentialless(client);
+	return false;
 }
 
 function computeVirtualCrossOriginIsolated(
@@ -40,7 +67,10 @@ function computeVirtualCrossOriginIsolated(
 		const nWin = new client.native.window(client.global);
 		const doc = nWin.document;
 		const docUrl = doc ? new client.native.Document(doc).URL : "";
-		const isBlankLike = docUrl === "about:blank" || docUrl === "about:srcdoc";
+		const isBlankLike =
+			docUrl === "about:blank" ||
+			docUrl === "about:srcdoc" ||
+			client.url.protocol === "blob:";
 		const parentWin =
 			nWin.parent !== client.global ? (nWin.parent as unknown as Self) : null;
 		const parentClient = parentWin ? client.box.globals.get(parentWin) : null;

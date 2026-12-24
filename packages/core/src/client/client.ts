@@ -3,6 +3,7 @@ import {
 	ProxyTransport,
 	RawHeaders,
 } from "@mercuryworkshop/proxy-transports";
+import { injectedAttribute } from "@/runtime-identity";
 import { SCRAMJETCLIENT } from "@/symbols";
 import { getClient, setClient } from "@client/clients";
 import { IFACE_NAME } from "@client/iface";
@@ -786,9 +787,30 @@ export class ScramjetClient {
 		nonce?: string;
 	}) {
 		this.initHeaders = ScramjetHeaders.fromRawHeaders(init.initHeaders);
-		if (iswindow && this.global.document) {
-			this.box.documents.set(this.global.document, this);
-			setClient(this.global.document, this);
+		if (iswindow) {
+			const nWin = new this.native.window(this.global);
+			try {
+				const nav = nWin.navigator;
+				if (nav) {
+					this.serviceWorker = new this.native.Navigator(nav).serviceWorker;
+				}
+			} catch {
+				// ignore if navigator/serviceWorker is inaccessible
+			}
+			const doc = nWin.document;
+			if (doc) {
+				this.box.documents.set(doc, this);
+				setClient(doc, this);
+				// Remove any bootstrap scripts via native querySelectorAll (the
+				// intercepted querySelectorAll hides internal attributes on reused
+				// windows such as about:blank -> srcdoc).
+				const injected = new this.native.Document(doc).querySelectorAll(
+					`script[${injectedAttribute}]`,
+				);
+				for (let i = 0; i < injected.length; i++) {
+					new this.native.Element(injected[i]).remove();
+				}
+			}
 		}
 		// Refresh sandbox flags when the Window is reused for a newly navigated Document
 		const sandboxFlags = this.captureSandboxFlags();
@@ -2246,7 +2268,19 @@ return { apply, construct };
 	}
 
 	rewriteUrl(url: string | URL, options?: RewriteUrlOptions): string {
-		return rewriteUrl(url, this.context, this.meta, options);
+		let merged = options;
+		if (this.sandboxedOrigin && !merged?.opaqueInitiator) {
+			merged = { ...merged, opaqueInitiator: true };
+		}
+		if (
+			merged?.navigateType === "location" &&
+			merged.isIframe === undefined &&
+			iswindow &&
+			typeof this.parentFrame() === "object"
+		) {
+			merged = { ...merged, isIframe: "1" };
+		}
+		return rewriteUrl(url, this.context, this.meta, merged);
 	}
 
 	unrewriteUrl(url: string | URL): string {
@@ -2260,12 +2294,22 @@ return { apply, construct };
 	 */
 	get isControlled(): boolean {
 		if (!iswindow) return true;
-		if (!this.serviceWorker) return false;
 		try {
-			return (
-				new this.native.ServiceWorkerContainer(this.serviceWorker)
-					.controller !== null
-			);
+			// A document whose real URL is under our proxy prefix was served by
+			// the service worker and its own fetch pipeline is controlled, even
+			// when Chromium leaves `navigator.serviceWorker.controller === null`
+			// on a `Window` reused across an initial `about:blank` -> navigation
+			// transition (e.g. `window.open(url)` hooked synchronously).
+			const realHref = String(this.global.location.href);
+			if (String_startsWith(realHref, this.context.prefix.href)) {
+				return true;
+			}
+			const nav = new this.native.window(this.global).navigator;
+			const sw =
+				(nav ? new this.native.Navigator(nav).serviceWorker : null) ??
+				this.serviceWorker;
+			if (!sw) return false;
+			return new this.native.ServiceWorkerContainer(sw).controller !== null;
 		} catch {
 			return false;
 		}

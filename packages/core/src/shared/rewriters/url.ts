@@ -13,12 +13,11 @@ import {
 } from "@rewriters/script-text";
 
 import {
-	TextEncoder_encode,
+	_Map,
 	_URL,
 	_URLSearchParams,
 	_Uint8Array,
 	_Blob,
-	atob,
 	selfLocation,
 	String,
 	String_charCodeAt,
@@ -27,6 +26,7 @@ import {
 	String_startsWith,
 	String_substring,
 	URL_createObjectURL,
+	URL_revokeObjectURL,
 } from "../snapshot";
 
 export { isJavascriptUrl, parserReadableUrl };
@@ -47,6 +47,7 @@ export type RewriteUrlOptions = {
 	isIframe?: string;
 	mode?: string;
 	credentials?: string;
+	opaqueInitiator?: boolean;
 	destination?: RequestDestination;
 };
 
@@ -186,7 +187,17 @@ export function rewriteBlob(
 	context: ScramjetContext,
 	meta: URLMeta,
 ) {
-	const blob = new _URL(url.substring("blob:".length));
+	const inner = String_substring(url, "blob:".length);
+	if (String_startsWith(inner, "null/")) {
+		const targetOrigin =
+			meta.origin.origin !== "null"
+				? meta.origin.origin
+				: meta.base.origin !== "null"
+					? meta.base.origin
+					: "null";
+		return "blob:" + targetOrigin + String_substring(inner, "null".length);
+	}
+	const blob = new _URL(inner);
 
 	return "blob:" + meta.origin.origin + blobTail(blob);
 }
@@ -196,7 +207,13 @@ export function unrewriteBlob(
 	context: ScramjetContext,
 	_meta: URLMeta,
 ) {
-	const blob = new _URL(url.substring("blob:".length));
+	const inner = String_substring(url, "blob:".length);
+	if (String_startsWith(inner, "null/")) {
+		return (
+			"blob:" + context.prefix.origin + String_substring(inner, "null".length)
+		);
+	}
+	const blob = new _URL(inner);
 
 	return "blob:" + context.prefix.origin + blobTail(blob);
 }
@@ -240,6 +257,43 @@ function rewriteUrlWithCodec(
  * Its fragment stays outside the encoded part, raw, as every URL's does, so a
  * later `location.hash` replaces it rather than adding to it.
  */
+const MAX_DATA_CONTROL_BLOB_BYTES = 32 * 1024 * 1024;
+const dataControlBlobs = new _Map<string, { url: string; bytes: number }>();
+let dataControlBlobBytes = 0;
+
+function getOrCreateDataControlBlob(payload: string): string {
+	const existing = dataControlBlobs.get(payload);
+	if (existing) {
+		// Refresh LRU position.
+		dataControlBlobs.delete(payload);
+		dataControlBlobs.set(payload, existing);
+		return existing.url;
+	}
+	const blob = new _Blob([payload]);
+	const bytes = blob.size;
+	const objectUrl = URL_createObjectURL(blob);
+	dataControlBlobs.set(payload, { url: objectUrl, bytes });
+	dataControlBlobBytes += bytes;
+
+	while (
+		dataControlBlobBytes > MAX_DATA_CONTROL_BLOB_BYTES &&
+		dataControlBlobs.size > 1
+	) {
+		const oldestKey = dataControlBlobs.keys().next().value;
+		if (oldestKey === undefined) break;
+		const oldest = dataControlBlobs.get(oldestKey)!;
+		dataControlBlobs.delete(oldestKey);
+		dataControlBlobBytes -= oldest.bytes;
+		try {
+			URL_revokeObjectURL(oldest.url);
+		} catch {
+			// ignore
+		}
+	}
+
+	return objectUrl;
+}
+
 function rewriteDataUrl(
 	url: string,
 	context: ScramjetContext,
@@ -265,10 +319,9 @@ function rewriteDataUrl(
 		return context.prefix.href + encoded + (fragment ?? "");
 	}
 
-	// Too long to travel: parked in a control blob holding the data: URL's
-	// text, not its decoded bytes, so the platform's own data: fetch still
-	// decides its type and its base64, and the request stays a data: request
-	const objectUrl = URL_createObjectURL(new _Blob([payload]));
+	// Too long to travel: parked in a deduplicated, byte-capped control blob
+	// holding the data: URL's text, not its decoded bytes.
+	const objectUrl = getOrCreateDataControlBlob(payload);
 
 	return (
 		context.prefix.href +
@@ -387,20 +440,28 @@ export function rewriteUrl(
 		if (options?.mode) paramsInit.set(QP.mode, options.mode);
 		if (options?.credentials)
 			paramsInit.set(QP.credentials, options.credentials);
+		if (options?.opaqueInitiator) paramsInit.set(QP.opaqueInitiator, "1");
 		if (options?.destination)
 			paramsInit.set(QP.destination, options.destination);
 
 		// specific tracking for sec-fetch-site
 		// don't send for the top level controller calling it in go()
-		const source = meta.origin.origin;
+		const source =
+			meta.origin.origin !== "null"
+				? meta.origin.origin
+				: meta.base.origin !== "null"
+					? meta.base.origin
+					: "null";
 		const initiator = meta.initiatorOrigin ?? source;
-		if (initiator !== context.prefix.origin) {
+		if (initiator === "null") {
+			paramsInit.set(QP.opaqueInitiator, "1");
+		} else if (initiator !== context.prefix.origin) {
 			paramsInit.set(QP.initiatorOrigin, initiator);
 		}
 		// the referrer's origin, where that is not the initiator's, for when the
 		// browser hands over nothing but the proxy's. not on a module, whose
 		// URL has to be the same whichever module imports it
-		if (!options?.isModule && source !== initiator) {
+		if (!options?.isModule && source !== "null" && source !== initiator) {
 			paramsInit.set(QP.referrerOrigin, source);
 		}
 

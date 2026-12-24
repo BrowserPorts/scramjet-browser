@@ -12,11 +12,17 @@ import {
 	ScramjetFetchRequest,
 } from ".";
 import { RawHeaders } from "@mercuryworkshop/proxy-transports";
-import { SafeSet } from "@/shared/htmlparser/safe";
+import {
+	isPotentiallyTrustworthy,
+	isSchemefulSameSite,
+	registrableDomain,
+} from "@/shared/domain";
+import { rewriteRefresh } from "@/shared/refresh";
 import {
 	_URL,
 	_Set,
 	Array_includes,
+	Navigator_userAgentData,
 	String_split,
 	String_startsWith,
 	String_toLowerCase,
@@ -32,6 +38,8 @@ import {
 	clientHintsAllowed,
 	withoutUaHints,
 } from "./clienthints";
+
+export { registrableDomain };
 
 /**
  * Headers for security policy features that haven't been emulated yet
@@ -68,6 +76,14 @@ const SEC_HEADERS = new _Set([
 	// This needs to be emulated, but for right now it isn't that important of a feature to be worried about
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Clear-Site-Data
 	"clear-site-data",
+	// Reporting, NEL, Document-Policy, and Speculation-Rules would bind to the
+	// shared proxy origin or emit direct unproxied traffic/reports.
+	"nel",
+	"report-to",
+	"reporting-endpoints",
+	"document-policy",
+	"document-policy-report-only",
+	"speculation-rules",
 ]);
 
 /**
@@ -211,6 +227,13 @@ export async function rewriteResponseHeaders(
 		else headers.delete(name);
 	}
 
+	if (headers.has("refresh")) {
+		headers.set(
+			"refresh",
+			rewriteRefresh(headers.get("refresh")!, handler.context, parsed.meta),
+		);
+	}
+
 	for (const urlHeader of URL_HEADERS) {
 		if (headers.has(urlHeader)) {
 			const url = headers.get(urlHeader)!;
@@ -223,10 +246,6 @@ export async function rewriteResponseHeaders(
 		const link = headers.get("link")!;
 		const rewritten = rewriteLinkHeader(link, handler.context, parsed.meta);
 		headers.set("link", rewritten);
-	}
-
-	if (headers.get("accept") === "text/event-stream") {
-		headers.set("content-type", "text/event-stream");
 	}
 
 	// scramjet runtime can use features that permissions-policy blocks
@@ -395,57 +414,76 @@ export async function rewriteRequestHeaders(
 	// script, an image or a document carries none. The mode is
 	// `computeFetchMode`'s, since the service worker reports it against the
 	// proxy's URL space
-	if (initiator) {
+	if (initiator || parsed.opaqueInitiator) {
 		const method = (request.method || "GET").toUpperCase();
 		const mode = computeFetchMode(request, parsed);
-		// Same-origin fetch()/XHR GET/HEAD requests (empty destination) carry
-		// no Origin header in Chromium, whereas CORS-mode subresources (module
-		// scripts, fonts, crossorigin images) and cross-origin CORS requests do.
-		const isEmptyDest = !parsed.destination;
+		// Same-origin fetch()/XHR GET/HEAD requests (empty destination with an
+		// explicit fetch mode) carry no Origin header in Chromium, whereas
+		// CORS-mode subresources (module scripts, fonts, crossorigin images,
+		// `<link rel=preload as=fetch crossorigin>`) and cross-origin CORS requests do.
+		const isEmptyFetch = !parsed.destination && parsed.fetchMode !== undefined;
 		if (
 			(method !== "GET" && method !== "HEAD") ||
 			mode === "websocket" ||
 			(mode === "cors" &&
-				(!isEmptyDest ||
+				(!isEmptyFetch ||
+					parsed.opaqueInitiator ||
+					parsed.redirectTainted ||
+					!initiator ||
 					initiator.origin !== parsed.url.origin ||
 					parsed.crossSiteRedirect))
 		) {
-			headers.set("Origin", initiator.origin);
+			const originValue =
+				parsed.redirectTainted ||
+				parsed.opaqueInitiator ||
+				!initiator ||
+				initiator.origin === "null"
+					? "null"
+					: initiator.origin;
+			headers.set("Origin", originValue);
 		}
 	}
 
 	if (parsed.referrer) headers.set("Referer", parsed.referrer);
 
-	const sameSiteContext = computeSameSiteContext(request, parsed, initiator);
-	const jar = handler.context.cookieJar;
-	// a store that decides for itself which cookies a request carries is told
-	// everything about the request, rather than only its URL and context
-	const cookies = jar.getRequestCookieHeader
-		? await jar.getRequestCookieHeader({
-				url: parsed.url,
-				fromJs: false,
-				sameSiteContext,
-				method: request.method,
-				destination: parsed.destination,
-				mode: request.mode,
-				cache: request.cache,
-				rawReferrer: request.rawReferrer,
-				referrer: request.referrer,
-				rawClientUrl: request.rawClientUrl,
-				clientId: request.clientId,
-				crossSiteRedirect: parsed.crossSiteRedirect,
-			})
-		: jar.getCookies(parsed.url, false, sameSiteContext);
+	if (shouldSendCredentials(request, parsed, initiator)) {
+		const sameSiteContext = computeSameSiteContext(request, parsed, initiator);
+		const jar = handler.context.cookieJar;
+		// a store that decides for itself which cookies a request carries is told
+		// everything about the request, rather than only its URL and context
+		const cookies = jar.getRequestCookieHeader
+			? await jar.getRequestCookieHeader({
+					url: parsed.url,
+					fromJs: false,
+					sameSiteContext,
+					method: request.method,
+					destination: parsed.destination,
+					mode: request.mode,
+					credentials: parsed.fetchCredentials ?? request.credentials,
+					cache: request.cache,
+					rawReferrer: request.rawReferrer,
+					referrer: request.referrer,
+					rawClientUrl: request.rawClientUrl,
+					clientId: request.clientId,
+					crossSiteRedirect: parsed.crossSiteRedirect,
+				})
+			: jar.getCookies(parsed.url, false, sameSiteContext);
 
-	if (cookies.length) {
-		headers.set("Cookie", cookies);
+		if (cookies.length) {
+			headers.set("Cookie", cookies);
+		}
 	}
 
 	applyFetchMetadataHeaders(headers, request, parsed, handler);
 	// After everything else, and keyed on the TARGET origin: the browser put
 	// the low-entropy three on this request for the PROXY's origin, and the
 	// high-entropy ones are owed to whoever asked for them by name.
-	applyClientHints(headers, parsed.url, clientHintsAllowed(parsed));
+	applyClientHints(
+		handler.context.cookieJar,
+		headers,
+		parsed.url,
+		clientHintsAllowed(parsed, initiator),
+	);
 
 	return headers;
 }
@@ -566,7 +604,11 @@ function applyFetchMetadataHeaders(
 	// rely on signals propagated from the page (the `sj$cred` URL param set by
 	// the client-side fetch proxy) plus destination-based defaults for request
 	// types that always include credentials.
-	if (site === "cross-site" && requestIncludesCredentials(request, parsed)) {
+	if (
+		Navigator_userAgentData !== undefined &&
+		site === "cross-site" &&
+		requestIncludesCredentials(request, parsed)
+	) {
 		headers.set("Sec-Fetch-Storage-Access", "none");
 	}
 
@@ -647,19 +689,59 @@ function requestIncludesCredentials(
 	request: ScramjetFetchRequest,
 	parsed: ScramjetFetchParsed,
 ): boolean {
-	if (parsed.fetchCredentialsInclude) return true;
+	if (parsed.fetchCredentials === "omit") return false;
+	if (parsed.fetchCredentialsInclude || request.credentials === "include") {
+		return true;
+	}
+	if (parsed.fetchCredentials === "same-origin") return false;
 	const dest = parsed.destination;
-	// fetch(): destination is "" (empty). XHR / report: destination is
-	// "report". Both default to credentials="same-origin", so cross-site
-	// requests don't include credentials unless the page explicitly opts in.
 	if (dest === "" || dest === "report") return false;
-	// ES modules (including module scripts and module-typed workers) default
-	// to credentials="same-origin", so cross-site fetches do not carry
-	// credentials.
 	if (parsed.isModule) return false;
-	// Other destinations (image, classic-script, style, audio, video, track,
-	// font, iframe, frame, document, embed, object, manifest, classic worker,
-	// sharedworker, serviceworker, ...) default to credentials="include".
+	return true;
+}
+
+/**
+ * Whether a request should send cookies and store response `Set-Cookie`
+ * headers under Fetch's credentials mode (`omit`, `same-origin`, `include`).
+ */
+export function shouldSendCredentials(
+	request: ScramjetFetchRequest,
+	parsed: ScramjetFetchParsed,
+	initiator: URL | undefined,
+): boolean {
+	// XHR can flip `withCredentials = true` after `open()`; the browser reports
+	// `request.credentials === "include"` in that case even when `$cred=same-origin`
+	// was stamped at `open()`.
+	const mode: RequestCredentials | undefined =
+		parsed.fetchCredentials === "omit"
+			? "omit"
+			: parsed.fetchCredentials === "include" ||
+				  request.credentials === "include"
+				? "include"
+				: parsed.fetchCredentials;
+
+	if (mode === "omit") return false;
+	if (mode === "include") return true;
+
+	const isSameOriginChain =
+		!parsed.opaqueInitiator &&
+		!parsed.crossSiteRedirect &&
+		parsed.fetchSiteState !== "same-site" &&
+		parsed.fetchSiteState !== "cross-site" &&
+		(!initiator ||
+			(initiator.origin !== "null" && initiator.origin === parsed.url.origin));
+
+	if (mode === "same-origin") {
+		return isSameOriginChain;
+	}
+
+	// Unstamped (HTML/navigation/CSS/element fetches): ES modules default to
+	// same-origin unless `crossorigin=use-credentials`, while other resource
+	// and navigation fetches default to include.
+	if (parsed.isModule) return isSameOriginChain;
+	if (parsed.destination === "" || parsed.destination === "report") {
+		return isSameOriginChain;
+	}
 	return true;
 }
 
@@ -785,41 +867,6 @@ export function resolveFetchInitiatorUrl(
 }
 
 /**
- * Whether a URL is "potentially trustworthy" per
- * https://w3c.github.io/webappsec-secure-contexts/#is-url-trustworthy.
- *
- * This is a slimmed-down implementation: HTTPS / WSS, file:, and the common
- * loopback hostnames (localhost, *.localhost, 127.0.0.0/8, ::1) are treated as
- * trustworthy. Everything else (including plain http:// to a real hostname) is
- * not.
- */
-function isPotentiallyTrustworthy(url: URL): boolean {
-	const protocol = url.protocol;
-	if (protocol === "https:" || protocol === "wss:" || protocol === "file:") {
-		return true;
-	}
-	if (protocol !== "http:" && protocol !== "ws:") {
-		// data:, blob:, etc. – defer to the caller; treated as not trustworthy
-		// for the purpose of attaching Sec-Fetch-* network headers.
-		return false;
-	}
-	return isLoopbackHost(url.hostname);
-}
-
-function isLoopbackHost(hostname: string): boolean {
-	if (hostname === "localhost" || hostname === "localhost.") return true;
-	if (hostname.endsWith(".localhost") || hostname.endsWith(".localhost.")) {
-		return true;
-	}
-	if (hostname === "[::1]" || hostname === "::1") return true;
-	// Match 127.0.0.0/8 (any 127.x.y.z address).
-	if (/^127\.(?:\d{1,3})\.(?:\d{1,3})\.(?:\d{1,3})$/.test(hostname)) {
-		return true;
-	}
-	return false;
-}
-
-/**
  * Compute the immediate Sec-Fetch-Site relation between an initiator origin and
  * a destination URL.
  *
@@ -837,11 +884,7 @@ export function computeFetchSite(
 	) {
 		return "same-origin";
 	}
-	if (
-		originUrl.protocol === destUrl.protocol &&
-		registrableDomain(originUrl.hostname) ===
-			registrableDomain(destUrl.hostname)
-	) {
+	if (isSchemefulSameSite(originUrl, destUrl)) {
 		return "same-site";
 	}
 	return "cross-site";
@@ -864,75 +907,29 @@ export function worstFetchSite(
  *
  * "strict"     – same-site or no known origin (allow all cookies)
  * "lax"        – cross-site top-level GET/HEAD navigation (block Strict)
- * "cross-site" – cross-site subresource or non-safe-method navigation (block Strict+Lax)
+ * "cross-site" – cross-site subresource, nested iframe, or non-safe navigation (block Strict+Lax)
  */
 function computeSameSiteContext(
 	request: ScramjetFetchRequest,
 	parsed: ScramjetFetchParsed,
 	rawOriginUrl: URL | undefined,
 ): "strict" | "lax" | "cross-site" {
+	const isTopLevelNav =
+		parsed.destination === "document" ||
+		(parsed.destination === "iframe" && !parsed.isIframe);
+	const isSafeMethod = request.method === "GET" || request.method === "HEAD";
+
 	// If a redirect chain previously passed through a cross-site origin, the
 	// final request is always treated as cross-site regardless of its destination.
-	if (parsed.crossSiteRedirect) {
-		const isNavigation =
-			parsed.destination === "document" || parsed.destination === "iframe";
-		const isSafeMethod = request.method === "GET" || request.method === "HEAD";
-		return isNavigation && isSafeMethod ? "lax" : "cross-site";
+	if (parsed.crossSiteRedirect || parsed.opaqueInitiator) {
+		return isTopLevelNav && isSafeMethod ? "lax" : "cross-site";
 	}
 
 	if (!rawOriginUrl) return "strict";
 
-	const originSite = registrableDomain(rawOriginUrl.hostname);
-	const targetSite = registrableDomain(parsed.url.hostname);
+	// Schemeful same-site → no SameSite restrictions
+	if (isSchemefulSameSite(rawOriginUrl, parsed.url)) return "strict";
 
-	// Same site → no SameSite restrictions
-	if (originSite === targetSite) return "strict";
-
-	// Cross-site request: check if it's a navigational GET/HEAD (lax) or subresource/POST (cross-site)
-	const isNavigation =
-		parsed.destination === "document" || parsed.destination === "iframe";
-	const isSafeMethod = request.method === "GET" || request.method === "HEAD";
-
-	if (isNavigation && isSafeMethod) return "lax";
+	if (isTopLevelNav && isSafeMethod) return "lax";
 	return "cross-site";
-}
-
-/**
- * The "registrable domain" (eTLD+1) of a hostname, for same-site checks:
- * cookies' SameSite, a redirect's site, a WebSocket handshake's cookies.
- *
- * No public suffix list: the last two labels, or three under a common
- * second-level suffix (`co.uk`, `com.au`, ...). Where it is wrong it is wrong
- * towards same-site, so a cookie the browser would send is never held back.
- * A leading `www.` is not special: `www.example.co.uk` and `ws.example.co.uk`
- * are one site, which stripping it made them not.
- */
-const secondLevel = new SafeSet([
-	"co",
-	"com",
-	"org",
-	"net",
-	"ac",
-	"gov",
-	"edu",
-	"ne",
-	"or",
-	"go",
-	"gv",
-]);
-
-export function registrableDomain(hostname: string): string {
-	// IPv4 / IPv6: site = exact IP
-	if (/^[\d.]+$/.test(hostname) || hostname.includes(":")) return hostname;
-
-	const labels = hostname.split(".");
-	const tld = labels[labels.length - 1];
-	// every `*.localhost` is the one site `localhost`
-	if (tld === "localhost") return "localhost";
-	if (labels.length <= 2) return hostname; // "example.com"
-
-	const take =
-		tld.length === 2 && secondLevel.has(labels[labels.length - 2]) ? 3 : 2;
-
-	return labels.slice(-take).join(".");
 }

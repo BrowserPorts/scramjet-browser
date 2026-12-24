@@ -14,12 +14,15 @@ import type { NativeErrorSite } from "@client/nativeerror";
 import {
 	Array_isArray,
 	Function_hasInstance,
+	Navigator_userAgentData,
 	Object_assign,
 	Object_create,
 	Object_setPrototypeOf,
 	Reflect_apply,
 	Reflect_get,
+	String_indexOf,
 	String_startsWith,
+	String_substring,
 	Symbol_iterator,
 	_URL,
 } from "@/shared/snapshot";
@@ -28,17 +31,19 @@ import {
  * Capture the page's intended `init.mode` / `init.credentials` and forward
  * them to `rewriteUrl` so they get stamped onto the proxy URL as `sj$mode` /
  * `sj$cred`. The service-side handler reads those back when computing
- * Sec-Fetch-Mode / Sec-Fetch-Storage-Access, since `event.request.mode` and
- * `event.request.credentials` from the SW are derived against the rewritten
- * same-origin URL and don't reflect the page's actual intent.
+ * Sec-Fetch-Mode / Sec-Fetch-Storage-Access and Fetch credentials enforcement,
+ * since `event.request.mode` and `event.request.credentials` from the SW are
+ * derived against the rewritten same-origin URL and don't reflect the page's
+ * actual intent.
  *
  * Takes the init as {@link readRequestInit} converted it, not the page's.
  */
 function rewriteUrlOptionsForFetch(init: Record<string, unknown>) {
 	return {
-		// `fetch()` and `new Request()` both default mode to "cors" per spec.
+		// `fetch()` and `new Request()` both default mode to "cors" and
+		// credentials to "same-origin" per Fetch spec.
 		mode: (init.mode as string | undefined) ?? "cors",
-		credentials: init.credentials === "include" ? "include" : undefined,
+		credentials: (init.credentials as string | undefined) ?? "same-origin",
 	};
 }
 
@@ -226,35 +231,41 @@ export default function (client: ScramjetClient, self: Self) {
 	const REQUEST_INIT: Record<string, IDLMember> = Object_assign(
 		Object_create(null),
 		{
-			adAuctionHeaders: "boolean",
-			attributionReporting: dictionaryReaderOf(
-				"AttributionReportingRequestOptions",
-				{
-					eventSourceEligible: "required boolean",
-					triggerEligible: "required boolean",
-				},
-				client.box,
-			),
 			// Chrome's is `any`, converted by the constructor steps rather
 			// than here: a string's `toString` runs after every member is read
 			body: "any",
-			browsingTopics: "boolean",
 			cache: "RequestCache",
 			credentials: "RequestCredentials",
-			duplex: "RequestDuplex",
 			headers: convertHeaders,
 			integrity: "DOMString",
 			keepalive: "boolean",
 			method: "ByteString",
 			mode: "RequestMode",
 			priority: "RequestPriority",
-			privateToken: "any",
 			redirect: "RequestRedirect",
 			referrer: "USVString",
 			referrerPolicy: "ReferrerPolicy",
-			sharedStorageWritable: "boolean",
 			signal: "AbortSignal?",
-			targetAddressSpace: "DOMString",
+			// Chromium-only Fetch partial dictionary members: omit on Firefox/Safari
+			// so non-Chromium engines never invoke getters for unsupported keys.
+			...(Navigator_userAgentData !== undefined
+				? {
+						adAuctionHeaders: "boolean",
+						attributionReporting: dictionaryReaderOf(
+							"AttributionReportingRequestOptions",
+							{
+								eventSourceEligible: "required boolean",
+								triggerEligible: "required boolean",
+							},
+							client.box,
+						),
+						browsingTopics: "boolean",
+						duplex: "RequestDuplex",
+						privateToken: "any",
+						sharedStorageWritable: "boolean",
+						targetAddressSpace: "DOMString",
+					}
+				: {}),
 		},
 	);
 
@@ -295,19 +306,30 @@ export default function (client: ScramjetClient, self: Self) {
 	 * URL by design, and one handed over from another realm never passed through
 	 * us at all. Fetching either as-is goes straight at the origin and fails.
 	 */
-	const proxyUrlFor = (n: Request): string | null => {
+	const proxyUrlFor = (
+		n: Request,
+		overrideCredentials?: RequestCredentials,
+	): string | null => {
 		const url: string = n.url;
+		const isPrefixed = String_startsWith(url, client.context.prefix.href);
+		const credentialsChanged =
+			overrideCredentials !== undefined &&
+			overrideCredentials !== n.credentials;
 
-		if (String_startsWith(url, client.context.prefix.href)) return null;
-		if (!String_startsWith(url, "http:") && !String_startsWith(url, "https:")) {
+		if (isPrefixed && !credentialsChanged) return null;
+		const logical = isPrefixed ? client.unrewriteUrl(url) : url;
+		if (
+			!String_startsWith(logical, "http:") &&
+			!String_startsWith(logical, "https:")
+		) {
 			return null;
 		}
 		// a disturbed body is the native's to refuse, with its own TypeError
 		if (n.bodyUsed) return null;
 
-		return client.rewriteUrl(url, {
+		return client.rewriteUrl(logical, {
 			mode: n.mode === "navigate" ? "cors" : n.mode,
-			credentials: n.credentials === "include" ? "include" : undefined,
+			credentials: overrideCredentials ?? n.credentials,
 		});
 	};
 
@@ -388,12 +410,38 @@ export default function (client: ScramjetClient, self: Self) {
 
 		if (mode !== "no-cors" || !integrity) return false;
 
-		const target = new _URL(client.unrewriteUrl(url));
+		let target: URL;
+		try {
+			target = new _URL(client.unrewriteUrl(url));
+		} catch {
+			return false;
+		}
 		if (target.protocol !== "http:" && target.protocol !== "https:") {
 			return false;
 		}
 
-		return target.origin !== client.url.origin;
+		return target.origin !== client.siteOrigin;
+	};
+
+	const isCrossOriginHttp = (rawUrl: string): boolean => {
+		let target: URL;
+		try {
+			const logical = String_startsWith(rawUrl, client.context.prefix.href)
+				? client.unrewriteUrl(rawUrl)
+				: rawUrl;
+			target = new _URL(logical);
+		} catch {
+			return false;
+		}
+		if (target.protocol !== "http:" && target.protocol !== "https:") {
+			return false;
+		}
+		return target.origin !== client.siteOrigin;
+	};
+
+	const stripFragment = (url: string): string => {
+		const hash = String_indexOf(url, "#");
+		return hash === -1 ? url : String_substring(url, 0, hash);
 	};
 
 	client.Intercept(
@@ -412,15 +460,33 @@ export default function (client: ScramjetClient, self: Self) {
 				const nativeThis = new client.native.window(this);
 
 				let request: RequestInfo;
+				let effectiveMode: string;
 				if (typeof input === "string") {
+					if (
+						String_startsWith(input, "blob:") &&
+						client.box.revokedBlobs.has(stripFragment(input))
+					) {
+						void nativeThis.origin;
+						throw client.errors.typeError({ detail: "Failed to fetch" });
+					}
+					effectiveMode = (init.mode as string | undefined) ?? "cors";
 					request = client.rewriteUrl(input, rewriteUrlOptionsForFetch(init));
 				} else {
 					const n = new client.native.Request(input);
-					const url = proxyUrlFor(n);
+					effectiveMode = (init.mode as string | undefined) ?? n.mode;
+					const url = proxyUrlFor(
+						n,
+						init.credentials as RequestCredentials | undefined,
+					);
 					request =
 						url === null
 							? input
 							: await copyRequest(input, n, url, init.signal !== undefined);
+				}
+
+				if (isOpaqueWithIntegrity(request, init)) {
+					void nativeThis.origin;
+					throw client.errors.typeError({ detail: "Failed to fetch" });
 				}
 
 				const controlled =
@@ -485,9 +551,35 @@ export default function (client: ScramjetClient, self: Self) {
 					response = await nativeThis.fetch(request, init);
 				}
 
-				if (isOpaqueWithIntegrity(request, init)) {
-					throw client.errors.typeError({ detail: "Failed to fetch" });
+				// Cross-origin `no-cors` fetch (including same-origin redirected
+				// cross-origin): return an opaque-filtered Response backed by native
+				// `Response.error()` (status 0, empty immutable headers, null body).
+				const finalUrl =
+					client.box.relayedResponses.get(response)?.url ??
+					new client.native.Response(response).url;
+				const initialUrl =
+					typeof request === "string"
+						? request
+						: new client.native.Request(request).url;
+				if (
+					effectiveMode === "no-cors" &&
+					(isCrossOriginHttp(initialUrl) || isCrossOriginHttp(finalUrl))
+				) {
+					try {
+						const body = new client.native.Response(response).body;
+						if (body) void new client.native.ReadableStream(body).cancel();
+					} catch {
+						// ignore cancellation errors on disturbed/locked streams
+					}
+					const opaque = nativeGlobal.Response.error();
+					client.box.relayedResponses.set(opaque, {
+						url: "",
+						redirected: false,
+						type: "opaque",
+					});
+					return opaque;
 				}
+
 				client.box.taggedResponses.add(response);
 
 				return response;

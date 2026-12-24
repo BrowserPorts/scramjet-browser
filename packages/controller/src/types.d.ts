@@ -13,6 +13,7 @@ export type TransferRequest = {
 	rawReferrerPolicy?: ReferrerPolicy;
 	destination: RequestDestination;
 	mode: RequestMode;
+	credentials?: RequestCredentials;
 	referrer: string;
 	method: string;
 	body: BodyType | null;

@@ -107,28 +107,8 @@ export default function (client: ScramjetClient, _self: Self) {
 			foreignContext,
 		});
 
-	const isXmlDocument = (node: Node | null): boolean => {
-		if (!node) return false;
-		const nNode = new client.native.Node(node);
-		const owner =
-			nNode.nodeType === 9 ? (node as Document) : nNode.ownerDocument;
-		return owner
-			? isXmlMimeType(new client.native.Document(owner).contentType)
-			: false;
-	};
-
-	const serialize = (
-		html: string,
-		foreignContext: ForeignContext,
-		xmlMode = false,
-	) => {
-		const unrewritten = unrewriteHtml(
-			html,
-			foreignContext,
-			client.context,
-			true,
-			xmlMode,
-		);
+	const serialize = (html: string, foreignContext: ForeignContext) => {
+		const unrewritten = unrewriteHtml(html, foreignContext, client.context);
 		return client.realm ? client.realm.unstub(unrewritten) : unrewritten;
 	};
 
@@ -189,7 +169,6 @@ export default function (client: ScramjetClient, _self: Self) {
 					out += serialize(
 						new client.native.Element(child).outerHTML,
 						insideForeignContext(client, child as Element),
-						isXmlDocument(child),
 					);
 					break;
 			}
@@ -258,7 +237,6 @@ export default function (client: ScramjetClient, _self: Self) {
 				return serialize(
 					super.innerHTML,
 					foreignContextForElement(client, this),
-					isXmlDocument(this),
 				);
 			}
 
@@ -298,11 +276,7 @@ export default function (client: ScramjetClient, _self: Self) {
 			get outerHTML(): string {
 				// the serialization contains this element's own tag, so it has to be
 				// re-parsed in the context that tag sits in
-				return serialize(
-					super.outerHTML,
-					insideForeignContext(client, this),
-					isXmlDocument(this),
-				);
+				return serialize(super.outerHTML, insideForeignContext(client, this));
 			}
 
 			@Arguments("(TrustedHTML or DOMString)", "optional SetHTMLUnsafeOptions")
@@ -376,7 +350,6 @@ export default function (client: ScramjetClient, _self: Self) {
 				return serialize(
 					super.getHTML(options),
 					foreignContextForElement(client, this),
-					isXmlDocument(this),
 				);
 			}
 
@@ -461,7 +434,6 @@ export default function (client: ScramjetClient, _self: Self) {
 				return serialize(
 					super.innerHTML,
 					foreignContextForElement(client, host),
-					isXmlDocument(host),
 				);
 			}
 
@@ -508,7 +480,6 @@ export default function (client: ScramjetClient, _self: Self) {
 				return serialize(
 					super.getHTML(options),
 					foreignContextForElement(client, host),
-					isXmlDocument(host),
 				);
 			}
 		},

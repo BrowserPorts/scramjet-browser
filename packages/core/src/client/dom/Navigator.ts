@@ -8,7 +8,8 @@ export default function (client: ScramjetClient) {
 			@Arguments("USVString", "optional BodyInit?")
 			@Returns("boolean")
 			sendBeacon(url: string, data?: BodyInit | null): boolean {
-				const rewritten = client.rewriteUrl(url);
+				// sendBeacon always uses credentials mode "include" per Beacon spec.
+				const rewritten = client.rewriteUrl(url, { credentials: "include" });
 				const controlled =
 					iswindow && !client.isControlled ? client.controlledClient() : null;
 				if (controlled) {

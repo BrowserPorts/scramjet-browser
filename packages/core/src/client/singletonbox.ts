@@ -67,6 +67,13 @@ export class SingletonBox {
 	trustedTypeCallbacks: _WeakMap<object, Record<string, unknown>> =
 		new _WeakMap();
 	scopedOpfsRoots: _WeakSet<FileSystemHandle> = new _WeakSet();
+	/** Per-client Storage wrapper factory so StorageEvent.storageArea returns the scoped proxy. */
+	storageWrappers: _WeakMap<ScramjetClient, (area: Storage) => Storage> =
+		new _WeakMap();
+	/** Recently revoked blob URLs (fragment stripped) rejected immediately by fetch(). */
+	revokedBlobs: _Set<string> = new _Set();
+	/** Logical lock names for native Lock instances handed out by LockManager.request. */
+	lockNames: _WeakMap<Lock, string> = new _WeakMap();
 	styleDeclarations: _WeakMap<CSSStyleDeclaration, CSSStyleDeclaration> =
 		new _WeakMap();
 	/** The declaration behind each wrapper in `styleDeclarations`. */

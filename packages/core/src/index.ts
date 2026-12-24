@@ -7,6 +7,8 @@ import { atob, _Uint8Array } from "@/shared/snapshot";
 import { setWasm } from "@rewriters/wasm";
 import { rewriteJs } from "@rewriters/js";
 import { registerProviders } from "@/shared/providers";
+import { defaultRegistrableDomain } from "@/shared/domain";
+import { parseDomain, ParseResultType, Validation } from "parse-domain";
 import { ScramjetVersionInfo } from "./types";
 
 declare const VERSION: string;
@@ -35,6 +37,38 @@ registerProviders({
 			handlerPrelude ?? "",
 			functionBody ?? false,
 		),
+	registrableDomain: (hostname) => {
+		const lower = hostname.toLowerCase();
+		if (lower === "localhost" || lower.endsWith(".localhost")) {
+			return "localhost";
+		}
+		const res = parseDomain(lower, { validation: Validation.Lax });
+		if (res.type === ParseResultType.Listed) {
+			if (res.domain) {
+				return `${res.domain}.${res.topLevelDomains.join(".")}`;
+			}
+			return res.topLevelDomains.join(".");
+		}
+		if (res.type === ParseResultType.Ip) {
+			return lower;
+		}
+		if (res.type === ParseResultType.Reserved) {
+			// Treat test/reserved namespaces (e.g. a.example.test / b.example.test)
+			// under last-two-labels so same-site test domains match browser behavior.
+			const labels = res.labels;
+			return labels.length > 2 ? labels.slice(-2).join(".") : lower;
+		}
+		return defaultRegistrableDomain(lower);
+	},
+	isPublicSuffix: (domain) => {
+		const lower = domain.toLowerCase();
+		if (!lower || lower === "localhost") return false;
+		const res = parseDomain(lower, { validation: Validation.Lax });
+		if (res.type === ParseResultType.Listed) {
+			return !res.domain;
+		}
+		return false;
+	},
 });
 
 declare const REWRITERWASM: string | undefined;
