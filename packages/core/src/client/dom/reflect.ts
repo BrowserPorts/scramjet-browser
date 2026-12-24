@@ -258,6 +258,8 @@ export default function (client: ScramjetClient, self: Self) {
 			get currentSrc(): string {
 				const current = super.currentSrc;
 				if (!current) return current;
+				const relayed = client.box.relayBlobs.get(current);
+				if (relayed !== undefined) return relayed;
 
 				return siteUrl(current);
 			}
@@ -344,6 +346,8 @@ export default function (client: ScramjetClient, self: Self) {
 			get currentSrc(): string {
 				const current = super.currentSrc;
 				if (!current) return current;
+				const relayed = client.box.relayBlobs.get(current);
+				if (relayed !== undefined) return relayed;
 
 				return siteUrl(current);
 			}

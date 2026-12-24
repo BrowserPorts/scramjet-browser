@@ -283,24 +283,6 @@ export async function doHandleFetch(
 		throw new TypeError("Failed to fetch (CORS check failed)");
 	}
 
-	// Enforce cross-origin `no-cors` response opacity server-side for plain
-	// empty-destination requests (no `$dest` subresource stamp): never deliver
-	// the cross-origin body or response headers to the renderer (closing bypasses
-	// such as Cache.add or direct SW fetches).
-	if (
-		request.rawDestination === "" &&
-		parsed.destination === "" &&
-		computeFetchMode(request, parsed) === "no-cors" &&
-		isCrossOriginRequest(request, parsed, handler).crossOrigin
-	) {
-		return {
-			body: "",
-			headers: new ScramjetHeaders(),
-			status: 200,
-			statusText: "",
-		};
-	}
-
 	const responseHeaders = await rewriteResponseHeaders(
 		handler,
 		request,
@@ -314,6 +296,25 @@ export async function doHandleFetch(
 		rawLocation !== null &&
 		rawLocation !== "" &&
 		_URL.canParse(rawLocation);
+
+	// Enforce cross-origin `no-cors` response opacity server-side for non-redirect
+	// empty-destination requests (no `$dest` subresource stamp) so redirected
+	// `no-cors` fetches and beacons still follow redirects and process cookies,
+	// while the final cross-origin body and headers are never exposed.
+	if (
+		!hasUsableRedirect &&
+		request.rawDestination === "" &&
+		parsed.destination === "" &&
+		computeFetchMode(request, parsed) === "no-cors" &&
+		isCrossOriginRequest(request, parsed, handler).crossOrigin
+	) {
+		return {
+			body: "",
+			headers: new ScramjetHeaders(),
+			status: 200,
+			statusText: "",
+		};
+	}
 
 	if (hasUsableRedirect) {
 		const location = new _URL(rawLocation);

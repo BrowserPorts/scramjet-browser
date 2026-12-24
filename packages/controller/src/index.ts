@@ -6,6 +6,7 @@ import {
 import {
 	BareResponse,
 	type ProxyTransport,
+	type RawHeaders,
 } from "@mercuryworkshop/proxy-transports";
 import { deepmerge } from "@fastify/deepmerge";
 import {
@@ -26,6 +27,7 @@ import {
 	Tap,
 	type CookieSyncOptions,
 	type FetchHooks,
+	type ScramjetClient,
 	type ScramjetConfig,
 	type ScramjetContext,
 	type ScramjetFlags,

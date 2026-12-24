@@ -77,6 +77,10 @@ export class SingletonBox {
 		new _WeakMap();
 	/** Recently revoked blob URLs (fragment stripped) rejected immediately by fetch(). */
 	revokedBlobs: _Set<string> = new _Set();
+	/** Subresource relay blob URLs -> logical site URLs (hidden from currentSrc and blocked from page fetch). */
+	relayBlobs: _Map<string, string> = new _Map();
+	/** UUID suffixes of subresource relay blobs, blocking reconstructed `blob:<siteOrigin>/<id>` fetches. */
+	relayBlobIds: _Set<string> = new _Set();
 	/** Logical lock names for native Lock instances handed out by LockManager.request. */
 	lockNames: _WeakMap<Lock, string> = new _WeakMap();
 	styleDeclarations: _WeakMap<CSSStyleDeclaration, CSSStyleDeclaration> =

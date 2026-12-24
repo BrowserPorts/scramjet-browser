@@ -95,24 +95,24 @@ function makeNullProtoEventInit(
 	return init as CustomEventInit;
 }
 
-function readWindowGetters(refWin: Window) {
+function readWindowGetters(refWin: Window, TopObject: typeof Object) {
 	const winProto = (refWin as unknown as { Window?: typeof Window }).Window
 		?.prototype;
 	return {
 		frameElement:
-			Object.getOwnPropertyDescriptor(refWin, "frameElement")?.get ??
+			TopObject.getOwnPropertyDescriptor(refWin, "frameElement")?.get ??
 			(winProto
-				? Object.getOwnPropertyDescriptor(winProto, "frameElement")?.get
+				? TopObject.getOwnPropertyDescriptor(winProto, "frameElement")?.get
 				: undefined),
 		parent:
-			Object.getOwnPropertyDescriptor(refWin, "parent")?.get ??
+			TopObject.getOwnPropertyDescriptor(refWin, "parent")?.get ??
 			(winProto
-				? Object.getOwnPropertyDescriptor(winProto, "parent")?.get
+				? TopObject.getOwnPropertyDescriptor(winProto, "parent")?.get
 				: undefined),
 		opener:
-			Object.getOwnPropertyDescriptor(refWin, "opener")?.get ??
+			TopObject.getOwnPropertyDescriptor(refWin, "opener")?.get ??
 			(winProto
-				? Object.getOwnPropertyDescriptor(winProto, "opener")?.get
+				? TopObject.getOwnPropertyDescriptor(winProto, "opener")?.get
 				: undefined),
 	};
 }
@@ -130,31 +130,38 @@ function originOfUrl(url: string | undefined): string | null {
 }
 
 /**
- * The controller frame whose iframe holds the document at `win`, found by the iframes
- * themselves. A frame that booted its own copy of the runtime cannot see the clients of
- * its ancestors, which belong to other copies, but the controller frame is a property
- * of the iframe element the application created, and that element can be read from any
- * window in the same origin. Realm mode needs it for every frame, since a frame with
- * no controller frame has no realm to send its scripts to.
+ * The controller frame whose embedder iframe holds the document at `win`.
  *
- * A window that another opened has no iframe above it, and takes the controller frame
- * of the window that opened it, so the page an OAuth popup loads runs its scripts in a
- * realm as the page that opened it does.
+ * Uses `realTop.Object` and `realTop.Reflect` (from the unhooked embedder
+ * window via `[LegacyUnforgeable]` `window.top`) so page code in a reused
+ * window can never intercept `realTop` by patching `Object`/`Reflect`.
+ * Walks all the way to the outermost matching handle so a page-forged
+ * `iframe[Symbol.for("controller frame handle")]` on an inner iframe is
+ * ignored whenever the real embedder `Frame` wraps it.
  */
-function controllerFrameAbove(win: Window): Frame | undefined {
-	// `window.top` is [LegacyUnforgeable], so for any iframe (even an already
-	// hooked reused window!) `win.top` is the unhooked embedder Window whose
-	// `frameElement` and `parent` accessors are genuine browser natives.
-	let getters = readWindowGetters(win);
+function controllerFrameAbove(
+	win: Window,
+	expectedPrefixPathname?: string,
+): Frame | undefined {
+	let TopObject: typeof Object = Object;
+	let TopReflect: typeof Reflect = Reflect;
+	let getters = readWindowGetters(win, TopObject);
 	try {
 		const realTop = win.top;
 		if (realTop && realTop !== win) {
-			getters = readWindowGetters(realTop);
+			const topObj = (realTop as unknown as { Object?: typeof Object }).Object;
+			const topRef = (realTop as unknown as { Reflect?: typeof Reflect })
+				.Reflect;
+			if (typeof topObj === "function") TopObject = topObj;
+			if (topRef && typeof topRef.apply === "function") TopReflect = topRef;
+			getters = readWindowGetters(realTop, TopObject);
 		}
 	} catch {
 		// cross-origin top; fall back to `win`'s own getters
 	}
 	if (typeof getters.frameElement !== "function") return undefined;
+
+	let outermostMatch: Frame | undefined;
 	let current: Window = win;
 	for (let depth = 0; depth < 64; depth++) {
 		let parent: Window;
@@ -162,33 +169,50 @@ function controllerFrameAbove(win: Window): Frame | undefined {
 		try {
 			parent =
 				typeof getters.parent === "function"
-					? (Reflect.apply(getters.parent, current, []) as Window)
+					? (TopReflect.apply(getters.parent, current, []) as Window)
 					: current.parent;
-			element = Reflect.apply(getters.frameElement, current, []);
+			element = TopReflect.apply(getters.frameElement, current, []);
 		} catch {
 			// A parent in another origin has nothing to read
-			return undefined;
+			break;
 		}
 		const handle = (element as Record<symbol, Frame | undefined> | null)?.[
 			CONTROLLERFRAME
 		];
-		if (handle) return handle;
+		if (
+			handle &&
+			typeof handle === "object" &&
+			typeof handle.prefix === "string" &&
+			handle.element === element &&
+			typeof handle.getClient === "function" &&
+			typeof handle.setClient === "function" &&
+			(!expectedPrefixPathname ||
+				expectedPrefixPathname.startsWith(handle.prefix))
+		) {
+			outermostMatch = handle;
+		}
 		if (parent === current) {
 			// The top of a tree that no controller frame holds: a window another opened goes on from its opener
 			let opener: Window | null;
 			try {
 				opener =
 					typeof getters.opener === "function"
-						? (Reflect.apply(getters.opener, current, []) as Window | null)
+						? (TopReflect.apply(getters.opener, current, []) as Window | null)
 						: (current.opener as Window | null);
 			} catch {
-				return undefined;
+				break;
 			}
-			if (!opener || opener === current) return undefined;
+			if (!opener || opener === current) break;
 			try {
 				const openerTop = opener.top;
 				if (openerTop && openerTop !== opener) {
-					getters = readWindowGetters(openerTop);
+					const topObj = (openerTop as unknown as { Object?: typeof Object })
+						.Object;
+					const topRef = (openerTop as unknown as { Reflect?: typeof Reflect })
+						.Reflect;
+					if (typeof topObj === "function") TopObject = topObj;
+					if (topRef && typeof topRef.apply === "function") TopReflect = topRef;
+					getters = readWindowGetters(openerTop, TopObject);
 				}
 			} catch {
 				// keep current getters
@@ -198,7 +222,7 @@ function controllerFrameAbove(win: Window): Frame | undefined {
 		}
 		current = parent;
 	}
-	return undefined;
+	return outermostMatch;
 }
 
 /**
@@ -277,7 +301,7 @@ type Init = {
 };
 
 export function load(init: Init) {
-	const controllerFrame = controllerFrameAbove(window);
+	const controllerFrame = controllerFrameAbove(window, init.prefix.pathname);
 	const currentRealmProto = Object_getPrototypeOf({}) as object;
 	const sync = {
 		initHeaders: init.initHeaders,
@@ -444,7 +468,10 @@ class ExecutionContextWrapper {
 		this.controllerFrame =
 			controllerFrame ??
 			inherited?.controllerFrame ??
-			controllerFrameAbove(global as unknown as Window);
+			controllerFrameAbove(
+				global as unknown as Window,
+				this.init.prefix.pathname,
+			);
 		// an initial blank, document-written or opened window reads the same jar
 		// as the window it came from
 		this.cookies = inherited?.cookies ?? new CookieMirror(new CookieJar());
@@ -560,6 +587,15 @@ class ExecutionContextWrapper {
 			this.cookies = new CookieMirror(freshJar);
 			this.cookieJar = freshJar;
 			this.client.context.cookieJar = freshJar;
+			this.client.context.interface.getInjectScripts =
+				this.init.yieldGetInjectScripts(
+					this.init.config,
+					this.init.sjconfig,
+					this.init.prefix,
+					freshJar,
+					this.init.codecEncode,
+					this.init.codecDecode,
+				);
 			this.originUrl = nextUrl;
 			if (prevOrigin !== null || originToken) {
 				const prevTransport = this.transport;
@@ -590,16 +626,18 @@ class ExecutionContextWrapper {
 
 	injectScramjet() {
 		const frame = this.global.frameElement as HTMLIFrameElement | null;
-		let controllerFrame = frame?.[CONTROLLERFRAME];
-		let isTopLevel = true;
-		if (!controllerFrame) {
-			isTopLevel = false;
-			controllerFrame =
-				this.controllerFrame ?? controllerFrameAbove(this.global.window);
-		}
+		// Never trust `frame[CONTROLLERFRAME]` directly: a page can define that
+		// well-known Symbol on an iframe it creates. Always use the outermost
+		// verified embedder Frame discovered via `controllerFrameAbove`.
+		const controllerFrame =
+			this.controllerFrame ??
+			controllerFrameAbove(this.global.window, this.init.prefix.pathname);
 		if (controllerFrame) {
 			this.controllerFrame = controllerFrame;
 		}
+		const isTopLevel = Boolean(
+			controllerFrame && frame && controllerFrame.element === frame,
+		);
 		const context: ScramjetContext = {
 			config: this.init.sjconfig,
 			prefix: this.init.prefix,

@@ -33,6 +33,7 @@ import {
 	URL_revokeObjectURL,
 	_Blob,
 	_Map,
+	_URL,
 	_Set,
 	_WeakMap,
 } from "@/shared/snapshot";
@@ -231,6 +232,7 @@ function createBlobUrl(
 	client: ScramjetClient,
 	buf: ArrayBuffer,
 	contentType: string,
+	logicalUrl: string,
 ): string {
 	const NativeBlob = client.nativeStore.get("window")?.Blob?.value;
 	const blob: Blob =
@@ -239,12 +241,18 @@ function createBlobUrl(
 			: new _Blob([buf], { type: contentType });
 	const url = client.createNativeObjectURL(blob) ?? URL_createObjectURL(blob);
 	trackedBlobsFor(client).add(url);
+	client.box.relayBlobs.set(url, logicalUrl);
+	const lastSlash = url.lastIndexOf("/");
+	if (lastSlash !== -1) {
+		client.box.relayBlobIds.add(url.slice(lastSlash + 1));
+	}
 
 	return url;
 }
 
 function revokeBlobUrl(client: ScramjetClient, blobUrl: string): void {
 	clientTrackedBlobs.get(client)?.delete(blobUrl);
+	client.box.relayBlobs.delete(blobUrl);
 	try {
 		client.revokeNativeObjectURL(blobUrl);
 	} catch {
@@ -537,7 +545,13 @@ function startSubresourceFetch(
 
 			const nHeaders = new controlled.native.Headers(nResp.headers);
 			const contentType = nHeaders.get("content-type") || spec.fallbackMime;
-			const blobUrl = createBlobUrl(client, buf, contentType);
+			let logicalUrl = rawValue;
+			try {
+				logicalUrl = new _URL(rawValue, client.meta.base).href;
+			} catch {
+				// keep rawValue if unparseable
+			}
+			const blobUrl = createBlobUrl(client, buf, contentType, logicalUrl);
 			recordBlob(element, attr, blobUrl);
 
 			if (queuedEntry) {

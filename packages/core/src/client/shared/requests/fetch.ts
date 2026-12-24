@@ -513,7 +513,8 @@ export default function (client: ScramjetClient, self: Self) {
 				if (typeof input === "string") {
 					if (
 						String_startsWith(input, "blob:") &&
-						client.box.revokedBlobs.has(stripFragment(input))
+						(client.box.revokedBlobs.has(stripFragment(input)) ||
+							client.isRelayBlobUrl(input))
 					) {
 						void nativeThis.origin;
 						throw client.errors.typeError({ detail: "Failed to fetch" });

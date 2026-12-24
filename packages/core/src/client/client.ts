@@ -2334,7 +2334,25 @@ return { apply, construct };
 		}
 	}
 
+	isRelayBlobUrl(raw: string): boolean {
+		if (!String_startsWith(raw, "blob:")) return false;
+		const hash = raw.indexOf("#");
+		const stripped = hash === -1 ? raw : raw.slice(0, hash);
+		if (this.box.relayBlobs.has(stripped)) return true;
+		const slash = stripped.lastIndexOf("/");
+		if (slash !== -1 && this.box.relayBlobIds.has(stripped.slice(slash + 1))) {
+			return true;
+		}
+		return false;
+	}
+
 	rewriteUrl(url: string | URL, options?: RewriteUrlOptions): string {
+		const raw = typeof url === "string" ? url : url.href;
+		if (this.isRelayBlobUrl(raw)) {
+			// Internal subresource relay blobs carry cross-origin bodies for
+			// uncontrolled frames and must never be readable through page URLs.
+			return "blob:null/00000000-0000-0000-0000-000000000000";
+		}
 		let merged = options;
 		if (this.sandboxedOrigin && !merged?.opaqueInitiator) {
 			merged = { ...merged, opaqueInitiator: true };

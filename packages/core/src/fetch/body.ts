@@ -188,9 +188,11 @@ function mustFailClosedXml(text: string, realm: boolean): boolean {
 	if (/<!doctype(?:[^>"'[]|"[^"]*"|'[^']*')*\[/i.test(text)) return true;
 	if (/<\?xml-stylesheet\b/i.test(text)) return true;
 	// Fail closed on any namespace-prefixed element (including non-ASCII XML
-	// name characters), because the non-namespace-aware XML rewriter compares
-	// full tag names and would miss `<h:script>`, `<h:iframe srcdoc=...>`, etc.
+	// name characters) or any non-`xlink` prefixed `:href` attribute, because
+	// the non-namespace-aware XML rewriter compares full tag names and only
+	// rewrites `href` and literal `xlink:href`.
 	if (/<\s*[^\s/>"'=!?][^>\s/]*:[^\s/>]+/.test(text)) return true;
+	if (/\s(?!xlink:)[^\s/>"'=]+:href(?=\s*=)/i.test(text)) return true;
 	return false;
 }
 
