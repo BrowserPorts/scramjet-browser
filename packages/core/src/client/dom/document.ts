@@ -10,7 +10,6 @@ import {
 	String_toLowerCase,
 	_URL,
 } from "@/shared/snapshot";
-import { SCRAMJETCLIENT } from "@/symbols";
 import { getClient } from "@client/clients";
 import { trustedString } from "@client/trustedtypes";
 import { openWindowSteps } from "@client/helpers";
@@ -338,9 +337,7 @@ export default function (client: ScramjetClient, self: Self) {
 				// the proxy worked it out when it served the document, and the
 				// document may be another frame's
 				const owner: ScramjetClient | undefined =
-					getClient(view) ??
-					client.box.globals.get(view as Self) ??
-					(view as any)[SCRAMJETCLIENT];
+					getClient(view) ?? client.box.globals.get(view as Self);
 				const served = (owner ?? client).documentReferrer;
 				if (served !== undefined) return served;
 

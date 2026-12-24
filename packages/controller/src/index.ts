@@ -622,12 +622,30 @@ export class Controller {
 				throw e;
 			}
 		},
-		initRemoteTransport: async (port) => {
+		initRemoteTransport: async (arg) => {
 			// cookies another tab saved belong in this page's first snapshot
 			await this.loadSavedCookies().catch((error) => {
 				console.error("Scramjet cookie synchronization failed:", error);
 			});
-			this.attachTransportPort(port, false);
+			const port = arg instanceof MessagePort ? arg : arg.port;
+			const sourceUrl = arg instanceof MessagePort ? undefined : arg.sourceUrl;
+			let derivedOriginUrl: string | undefined;
+			if (sourceUrl) {
+				try {
+					const parsed = new URL(sourceUrl);
+					const frame = this.frames.find((f) =>
+						parsed.pathname.startsWith(f.prefix),
+					);
+					if (frame) {
+						const logical = unrewriteUrl(parsed, frame.fetchHandler.context);
+						const logicalUrl = parseHttpOriginUrl(logical);
+						if (logicalUrl) derivedOriginUrl = logicalUrl.href;
+					}
+				} catch {
+					// about:blank / non-proxied sourceUrl
+				}
+			}
+			this.attachTransportPort(port, false, undefined, derivedOriginUrl);
 		},
 	};
 
@@ -784,9 +802,10 @@ export class Controller {
 			sendSetCookie: async ({ cookies }) => {
 				const run = this.cookieWriteChain.then(async () => {
 					await this.loadSavedCookies(true);
-					// Guest RPC may never clear the shared jar and may only write
-					// cookies for its own registered origin.
+					// Guest RPC may never clear the shared jar and must have a bound
+					// http(s) origin (fail closed if unregistered or opaque).
 					const channelOrigin = parseHttpOriginUrl(channel.originUrl)?.origin;
+					if (!channelOrigin) return;
 					const accepted = await this.applyCookieSyncEntries(
 						cookies,
 						channelOrigin,
@@ -808,7 +827,17 @@ export class Controller {
 				channel.receivesCookies = active;
 				channel.behind = false;
 				if (nextOriginUrl !== undefined) {
-					channel.originUrl = nextOriginUrl;
+					const existingOrigin = parseHttpOriginUrl(channel.originUrl)?.origin;
+					const nextOrigin = parseHttpOriginUrl(nextOriginUrl)?.origin;
+					// Bind origin only once per transport channel (initial about:blank ->
+					// first http(s) origin, or same-origin path update); a cross-origin
+					// navigation opens a fresh SW-authenticated transport channel.
+					if (
+						nextOrigin &&
+						(!existingOrigin || existingOrigin === nextOrigin)
+					) {
+						channel.originUrl = nextOriginUrl;
+					}
 				}
 				// a page shown again (or newly registered with its origin) receives
 				// an origin-scoped snapshot
@@ -837,6 +866,11 @@ export class Controller {
 			this.scramjetConfig,
 			init.scramjetConfig || {},
 		) as ScramjetConfig;
+		// Per-controller random secret for private cross-bundle client lookup
+		// (never exposed in URLs, headers, DOM attributes, or window properties).
+		(
+			this.scramjetConfig as ScramjetConfig & { clientLookupSecret?: string }
+		).clientLookupSecret ??= makeId();
 		// Always mask this controller's own runtime assets from resource timing
 		// and cleaned stack traces, even if an embedder overrides asset paths
 		// without duplicating them into `scramjetConfig.maskedfiles`.

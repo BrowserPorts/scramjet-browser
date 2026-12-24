@@ -163,8 +163,7 @@ function isManagedWindow(viewer: ScramjetClient, candidate: Window): boolean {
 	try {
 		return !!(
 			getClient(candidate) ??
-			viewer.box.globals.get(candidate as unknown as Self) ??
-			(candidate as any)[SCRAMJETCLIENT]
+			viewer.box.globals.get(candidate as unknown as Self)
 		);
 	} catch {
 		return true;

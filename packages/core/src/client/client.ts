@@ -4,8 +4,8 @@ import {
 	RawHeaders,
 } from "@mercuryworkshop/proxy-transports";
 import { injectedAttribute } from "@/runtime-identity";
-import { SCRAMJETCLIENT } from "@/symbols";
-import { getClient, setClient } from "@client/clients";
+import { getClient, setClient, setClientLookupSecret } from "@client/clients";
+import { incumbentFor, interceptDepth } from "@client/shared/incumbency";
 import { IFACE_NAME } from "@client/iface";
 import {
 	generatedFrameName,
@@ -304,9 +304,6 @@ function findBox(global: Window, seen: Window[]): SingletonBox | null {
 	try {
 		const existing = getClient(global);
 		if (existing) return existing.box;
-		if ((SCRAMJETCLIENT in global) as any) {
-			return global[SCRAMJETCLIENT].box;
-		}
 	} catch {}
 
 	try {
@@ -412,6 +409,10 @@ export class ScramjetClient {
 		| ((obj: Blob | MediaSource) => string)
 		| null = null;
 	private nativeRevokeObjectUrlFn: ((url: string) => void) | null = null;
+	/** Realm-bound navigation helper so Blink attributes Referer/Referrer-Policy to the incumbent realm. */
+	private realmNavigate:
+		| ((loc: Location, mode: 0 | 1 | 2, url: string) => void)
+		| null = null;
 	/** Active `new.target` during an `@Constructor` body invocation. */
 	activeNewTarget: any = null;
 	serviceWorker: ServiceWorkerContainer;
@@ -611,6 +612,33 @@ export class ScramjetClient {
 				this.nativeRevokeObjectUrlFn = revokeDesc.value;
 			}
 		}
+
+		if (iswindow) {
+			try {
+				const NativeFunction = this.global.Function;
+				if (typeof NativeFunction === "function") {
+					this.realmNavigate = new NativeFunction(
+						"loc",
+						"mode",
+						"url",
+						"if (mode === 1) loc.assign(url); else if (mode === 2) loc.replace(url); else loc.href = url;",
+					) as (loc: Location, mode: 0 | 1 | 2, url: string) => void;
+				}
+			} catch {
+				this.realmNavigate = null;
+			}
+		}
+	}
+
+	/** Executes a Location navigation inside this client's own Window realm. */
+	navigateLocation(loc: Location, mode: 0 | 1 | 2, url: string): void {
+		if (this.realmNavigate) {
+			this.realmNavigate(loc, mode, url);
+			return;
+		}
+		if (mode === 1) loc.assign(url);
+		else if (mode === 2) loc.replace(url);
+		else loc.href = url;
 	}
 
 	/** Create a `blob:` URL owned by this client's own document/realm. */
@@ -632,7 +660,12 @@ export class ScramjetClient {
 		public global: GlobalThis,
 		public init: ScramjetClientInit,
 	) {
-		if (getClient(global) || SCRAMJETCLIENT in global) {
+		const lookupSecret =
+			(init.context.config as { clientLookupSecret?: string })
+				.clientLookupSecret ?? init.context.prefix.href;
+		setClientLookupSecret(lookupSecret);
+
+		if (getClient(global)) {
 			dbg.error(
 				"attempted to initialize a scramjet client, but one is already loaded - this is very bad",
 			);
@@ -773,10 +806,6 @@ export class ScramjetClient {
 			},
 		};
 		this.locationProxy = createLocationProxy(this, global);
-
-		if (!this.realm) {
-			global[SCRAMJETCLIENT] = this;
-		}
 	}
 
 	/** Apply document injection init when a client was already installed (e.g. early contentWindow). */
@@ -954,6 +983,9 @@ export class ScramjetClient {
 			return;
 		}
 
+		const sender =
+			(iswindow ? incumbentFor(this, interceptDepth(this)) : null) ?? this;
+
 		Tap.dispatch(
 			this.hooks.lifecycle.navigate,
 			{
@@ -964,9 +996,12 @@ export class ScramjetClient {
 			},
 		);
 
-		this.global.location.href = this.rewriteUrl(url, {
+		const rewritten = sender.rewriteUrl(url, {
 			navigateType: "location",
+			isIframe:
+				iswindow && typeof this.parentFrame() === "object" ? "1" : undefined,
 		});
+		sender.navigateLocation(this.global.location, 0, rewritten);
 	}
 
 	/**
@@ -2351,10 +2386,7 @@ return { apply, construct };
 			if (parent === this.global.window) return "top";
 
 			return (
-				getClient(parent) ??
-				this.box.globals.get(parent as Self) ??
-				parent[SCRAMJETCLIENT] ??
-				"foreign"
+				getClient(parent) ?? this.box.globals.get(parent as Self) ?? "foreign"
 			);
 		} catch {
 			return "unreachable";

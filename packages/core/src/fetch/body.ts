@@ -22,9 +22,7 @@ import type { DocumentPolicy } from "@rewriters/policy";
 import { documentReferrer } from "./headers";
 import { isDocumentDestination } from "./util";
 import {
-	String_slice,
 	String_toLowerCase,
-	String_trim,
 	TextDecoder_decode,
 	_TextDecoder,
 	_Uint8Array,
@@ -140,8 +138,16 @@ function hasBinarySignature(b: Uint8Array): boolean {
  */
 function sniffMarkupKind(bytes: Uint8Array): "html" | "xml" | null {
 	if (hasBinarySignature(bytes)) return null;
-	// Skip leading ASCII whitespace
+	// Skip optional UTF-8 BOM and leading ASCII whitespace
 	let i = 0;
+	if (
+		bytes.length >= 3 &&
+		bytes[0] === 0xef &&
+		bytes[1] === 0xbb &&
+		bytes[2] === 0xbf
+	) {
+		i = 3;
+	}
 	const limit = bytes.length < 512 ? bytes.length : 512;
 	while (
 		i < limit &&
@@ -154,10 +160,9 @@ function sniffMarkupKind(bytes: Uint8Array): "html" | "xml" | null {
 		i++;
 	}
 	if (i >= limit || bytes[i] !== 0x3c /* '<' */) return null;
+	const prefixEnd = i + 32 < bytes.length ? i + 32 : bytes.length;
 	const prefix = String_toLowerCase(
-		new _TextDecoder("latin1").decode(
-			bytes.subarray(i, Math.min(bytes.length, i + 32)),
-		),
+		new _TextDecoder("latin1").decode(bytes.subarray(i, prefixEnd)),
 	);
 	if (prefix.startsWith("<?xml") || prefix.startsWith("<svg")) return "xml";
 	if (
@@ -178,7 +183,8 @@ function sniffMarkupKind(bytes: Uint8Array): "html" | "xml" | null {
  */
 function mustFailClosedXml(text: string, realm: boolean): boolean {
 	if (realm) return true;
-	if (/<!doctype[\s\S]*?\[/i.test(text)) return true;
+	// Restrict internal-subset detection to inside the DOCTYPE declaration itself.
+	if (/<!doctype[^>]*\[/i.test(text)) return true;
 	if (/<\?xml-stylesheet\b/i.test(text)) return true;
 	if (/<\s*[a-zA-Z_][\w.-]*:script\b/i.test(text)) return true;
 	return false;
@@ -248,9 +254,26 @@ export async function rewriteBody(
 			});
 		}
 
-		// Missing or invalid Content-Type: sniff per WHATWG MIME sniffing so
-		// unlabelled HTML/XML cannot execute unhooked, while PDFs/binaries pass through.
-		if (!parsedMime) {
+		// Multipart responses (such as multipart/x-mixed-replace with HTML parts
+		// on Gecko) cannot be safely rewritten part-by-part; fail closed.
+		if (parsedMime && parsedMime.type === "multipart") {
+			responseHeaders?.set("x-content-type-options", "nosniff");
+			responseHeaders?.set(
+				"content-security-policy",
+				"script-src 'none'; object-src 'none'",
+			);
+			return response.body;
+		}
+
+		// Missing, invalid, or browser-sniffable unknown Content-Type: sniff per
+		// WHATWG MIME sniffing so unlabelled/unknown HTML/XML cannot execute
+		// unhooked, while PDFs/binaries pass through with nosniff.
+		const unknownMime =
+			!parsedMime ||
+			parsedMime.essence === "unknown/unknown" ||
+			parsedMime.essence === "application/unknown" ||
+			parsedMime.essence === "*/*";
+		if (unknownMime) {
 			const buf = await response.arrayBuffer();
 			const bytes = new _Uint8Array(buf);
 			const sniffed = sniffMarkupKind(bytes);
@@ -279,11 +302,12 @@ export async function rewriteBody(
 			if (!hasBinarySignature(bytes)) {
 				// Prevent browser from sniffing unknown unlabelled text as HTML
 				responseHeaders?.set("content-type", "text/plain; charset=utf-8");
-				responseHeaders?.set("x-content-type-options", "nosniff");
 			}
+			responseHeaders?.set("x-content-type-options", "nosniff");
 			return buf;
 		}
 
+		responseHeaders?.set("x-content-type-options", "nosniff");
 		return response.body;
 	}
 

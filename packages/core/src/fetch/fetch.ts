@@ -97,6 +97,56 @@ function applyDocumentPolicy(
 	headers.set("Cache-Control", "private, no-store");
 }
 
+function passesCorsCheck(
+	request: ScramjetFetchRequest,
+	parsed: ScramjetFetchParsed,
+	handler: ScramjetFetchHandler,
+	rawHeaders: RawHeaders,
+): boolean {
+	if (parsed.fetchMode !== "cors" || isDocument(parsed)) return true;
+	const initiator = resolveFetchInitiatorUrl(request, parsed, handler);
+	const isCrossOrigin =
+		parsed.opaqueInitiator ||
+		parsed.redirectTainted ||
+		(!!initiator &&
+			(initiator.origin === "null" || initiator.origin !== parsed.url.origin));
+	if (!isCrossOrigin) return true;
+
+	const originValue =
+		parsed.redirectTainted ||
+		parsed.opaqueInitiator ||
+		!initiator ||
+		initiator.origin === "null"
+			? "null"
+			: initiator.origin;
+
+	const acaoValues: string[] = [];
+	const acacValues: string[] = [];
+	for (let i = 0; i < rawHeaders.length; i++) {
+		const k = rawHeaders[i][0].toLowerCase();
+		if (k === "access-control-allow-origin") {
+			acaoValues[acaoValues.length] = rawHeaders[i][1].trim();
+		} else if (k === "access-control-allow-credentials") {
+			acacValues[acacValues.length] = rawHeaders[i][1].trim();
+		}
+	}
+
+	if (acaoValues.length !== 1) return false;
+	const acao = acaoValues[0];
+	const includeCreds = shouldSendCredentials(request, parsed, initiator);
+
+	if (acao === "*") {
+		return !includeCreds;
+	}
+	if (acao !== originValue) {
+		return false;
+	}
+	if (includeCreds) {
+		return acacValues.length === 1 && acacValues[0] === "true";
+	}
+	return true;
+}
+
 export async function doHandleFetch(
 	handler: ScramjetFetchHandler,
 	request: ScramjetFetchRequest,
@@ -201,6 +251,13 @@ export async function doHandleFetch(
 		response.rawHeaders,
 		response.status,
 	);
+
+	// Enforce Fetch CORS response readability for cross-origin CORS requests so
+	// a proxied page cannot read cross-origin bodies (especially credentialed
+	// ones) without an explicit Access-Control-Allow-Origin opt-in.
+	if (!passesCorsCheck(request, parsed, handler, response.rawHeaders)) {
+		throw new TypeError("Failed to fetch (CORS check failed)");
+	}
 
 	const responseHeaders = await rewriteResponseHeaders(
 		handler,

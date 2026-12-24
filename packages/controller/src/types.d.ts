@@ -31,10 +31,14 @@ export type TransferResponse = {
 	statusText: string;
 };
 
+export type InitRemoteTransportArg =
+	| MessagePort
+	| { port: MessagePort; sourceUrl?: string };
+
 export type Controllerbound = {
 	ready: [];
 	request: [TransferRequest, TransferResponse];
-	initRemoteTransport: [MessagePort];
+	initRemoteTransport: [InitRemoteTransportArg];
 };
 
 export type SWbound = {

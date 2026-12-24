@@ -418,10 +418,13 @@ export async function rewriteRequestHeaders(
 		const method = (request.method || "GET").toUpperCase();
 		const mode = computeFetchMode(request, parsed);
 		// Same-origin fetch()/XHR GET/HEAD requests (empty destination with an
-		// explicit fetch mode) carry no Origin header in Chromium, whereas
-		// CORS-mode subresources (module scripts, fonts, crossorigin images,
-		// `<link rel=preload as=fetch crossorigin>`) and cross-origin CORS requests do.
-		const isEmptyFetch = !parsed.destination && parsed.fetchMode !== undefined;
+		// explicit fetch mode or credentials stamp) carry no Origin header in
+		// Chromium, whereas CORS-mode subresources (module scripts, fonts,
+		// crossorigin images, `<link rel=preload as=fetch crossorigin>`) and
+		// cross-origin CORS requests do.
+		const isEmptyFetch =
+			!parsed.destination &&
+			(parsed.fetchMode !== undefined || parsed.fetchCredentials !== undefined);
 		if (
 			(method !== "GET" && method !== "HEAD") ||
 			mode === "websocket" ||

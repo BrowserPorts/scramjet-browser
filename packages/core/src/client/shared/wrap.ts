@@ -31,9 +31,7 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 		const isManagedWindow = (candidate: Window): boolean => {
 			try {
 				return !!(
-					getClient(candidate) ??
-					client.box.globals.get(candidate as Self) ??
-					(candidate as any)[SCRAMJETCLIENT]
+					getClient(candidate) ?? client.box.globals.get(candidate as Self)
 				);
 			} catch {
 				return false;

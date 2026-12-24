@@ -183,8 +183,10 @@ where
 		match target {
 			AssignmentTarget::AssignmentTargetIdentifier(p) => {
 				if p.name == "location" {
-					self.jschanges.add(rewrite!(p.span(), TempVar));
-					*location_assigned = true;
+					// Use an inline setter target so assignment occurs at the exact
+					// left-to-right spec evaluation point (preserving dependent
+					// defaults and abrupt completion semantics).
+					self.jschanges.add(rewrite!(p.span(), LocationAssignTarget));
 				}
 			}
 			AssignmentTarget::StaticMemberExpression(_)
@@ -231,21 +233,25 @@ where
 			match prop {
 				AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
 					// { location } = self;
-					// correct thing to do here is to change it into an AsignmentTargetPropertyProperty
-					// { $sj_location: location } = self;
+					// correct thing to do here is to change it into an AssignmentTargetPropertyProperty
+					// { $sj_location: ({set _(v){...}})._ } = self;
 					if UNSAFE_GLOBALS.contains(&p.binding.name.to_string().as_str()) {
-						let mut tempvar = false;
 						if p.binding.name == "location" {
-							tempvar = true;
-							*location_assigned = true;
+							self.jschanges.add(rewrite!(
+								p.binding.span(),
+								RebindLocationAssign {
+									ident: p.binding.name.clone(),
+								}
+							));
+						} else {
+							self.jschanges.add(rewrite!(
+								p.binding.span(),
+								RebindProperty {
+									ident: p.binding.name.clone(),
+									tempvar: false,
+								}
+							));
 						}
-						self.jschanges.add(rewrite!(
-							p.binding.span(),
-							RebindProperty {
-								ident: p.binding.name.clone(),
-								tempvar,
-							}
-						));
 					}
 
 					if let Some(d) = &p.init {
@@ -1315,36 +1321,32 @@ where
 				self.handle_assignment_target_member(&it.left);
 			}
 			AssignmentTarget::ObjectAssignmentTarget(o) => {
-				if self.flags.destructure_rewrites {
-					let mut restids: Vec<Atom<'data>> = Vec::new();
-					let mut location_assigned: bool = false;
-					self.recurse_object_assignment_target(o, &mut restids, &mut location_assigned);
+				let mut restids: Vec<Atom<'data>> = Vec::new();
+				let mut location_assigned: bool = false;
+				self.recurse_object_assignment_target(o, &mut restids, &mut location_assigned);
 
-					if !restids.is_empty() || location_assigned {
-						self.jschanges.add(rewrite!(
-							it.span,
-							WrapObjectAssignment {
-								restids,
-								location_assigned
-							}
-						));
-					}
+				if self.flags.destructure_rewrites && (!restids.is_empty() || location_assigned) {
+					self.jschanges.add(rewrite!(
+						it.span,
+						WrapObjectAssignment {
+							restids,
+							location_assigned
+						}
+					));
 				}
 			}
 			AssignmentTarget::ArrayAssignmentTarget(a) => {
-				if self.flags.destructure_rewrites {
-					let mut restids: Vec<Atom<'data>> = Vec::new();
-					let mut location_assigned: bool = false;
-					self.recurse_array_assignment_target(a, &mut restids, &mut location_assigned);
-					if !restids.is_empty() || location_assigned {
-						self.jschanges.add(rewrite!(
-							it.span,
-							WrapObjectAssignment {
-								restids,
-								location_assigned
-							}
-						));
-					}
+				let mut restids: Vec<Atom<'data>> = Vec::new();
+				let mut location_assigned: bool = false;
+				self.recurse_array_assignment_target(a, &mut restids, &mut location_assigned);
+				if self.flags.destructure_rewrites && (!restids.is_empty() || location_assigned) {
+					self.jschanges.add(rewrite!(
+						it.span,
+						WrapObjectAssignment {
+							restids,
+							location_assigned
+						}
+					));
 				}
 			}
 			AssignmentTarget::PrivateFieldExpression(p) => {

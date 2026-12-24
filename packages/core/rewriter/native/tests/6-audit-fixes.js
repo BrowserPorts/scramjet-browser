@@ -107,3 +107,16 @@ function testUnicode() {
 	const s = "café 🚀 日本語";
 	return [s, location.href];
 }
+
+// 10. Destructuring assignment evaluation order (dependent defaults & abrupt completion)
+function testDestructuringOrder(boom) {
+	let location = 1;
+	let seen;
+	[location, seen = location] = [2];
+	let seenObj;
+	({ location, b: seenObj = location } = { location: 3 });
+	try {
+		[location, seen = boom()] = [4];
+	} catch {}
+	return [location, seen, seenObj];
+}

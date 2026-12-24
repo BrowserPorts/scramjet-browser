@@ -56,9 +56,14 @@ function replaceStreamsWithPorts(
 						} else {
 							sendPort.postMessage({ c: chunk });
 						}
-					} catch {
+					} catch (postErr) {
 						closed = true;
 						void reader.cancel().catch(() => {});
+						try {
+							sendPort.postMessage({ e: String(postErr) });
+						} catch {
+							// ignore
+						}
 						try {
 							sendPort.close();
 						} catch {
@@ -97,6 +102,11 @@ function replaceStreamsWithPorts(
 				}
 			}
 		};
+		sendPort.addEventListener("close", () => {
+			if (closed) return;
+			closed = true;
+			void reader.cancel().catch(() => {});
+		});
 		sendPort.start();
 		return recvPort;
 	};
@@ -202,6 +212,13 @@ function restoreStreamsFromPorts(value: unknown): unknown {
 						}
 					}
 				};
+				port.addEventListener("close", () => {
+					try {
+						controller.error(new Error("RPC stream port closed"));
+					} catch {
+						// ignore
+					}
+				});
 				port.start();
 			},
 			pull() {
@@ -351,17 +368,22 @@ export class RpcHelper<
 		const token = this.counter++;
 		return new Promise((resolve, reject) => {
 			this.promiseCallbacks.set(token, { resolve, reject });
-			this.postWithFallback(
-				{
-					[this.id]: {
-						$type: "request",
-						$method: method,
-						$args: args,
-						$token: token,
+			try {
+				this.postWithFallback(
+					{
+						[this.id]: {
+							$type: "request",
+							$method: method,
+							$args: args,
+							$token: token,
+						},
 					},
-				},
-				transfer,
-			);
+					transfer,
+				);
+			} catch (err) {
+				this.promiseCallbacks.delete(token);
+				reject(err);
+			}
 		});
 	}
 }

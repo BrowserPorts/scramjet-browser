@@ -16,12 +16,14 @@ addEventListener("message", (e) => {
 			return;
 		}
 		const source = (e as ExtendableMessageEvent).source;
+		let sourceUrl: string | undefined;
 		if (source && "url" in source && typeof source.url === "string") {
 			try {
 				if (new URL(source.url).origin !== location.origin) {
 					port.close();
 					return;
 				}
+				sourceUrl = source.url;
 			} catch {
 				port.close();
 				return;
@@ -49,14 +51,17 @@ addEventListener("message", (e) => {
 				console.error("No relevant controller found for transport init");
 				return;
 			}
-			tab.rpc.call("initRemoteTransport", port, [port]);
+			tab.rpc.call("initRemoteTransport", { port, sourceUrl }, [port]);
 		});
 		(e as ExtendableMessageEvent).waitUntil(pending);
 	}
 });
 
+const OWNER_LIVENESS_TTL_MS = 2000;
+
 class ControllerReference {
 	rpc: RpcHelper<SWbound, Controllerbound>;
+	lastAliveAt = Date.now();
 
 	constructor(
 		public prefix: string,
@@ -199,11 +204,16 @@ addEventListener("message", (e) => {
 		(e as ExtendableMessageEvent).waitUntil(rememberPrefix(basePrefix));
 	}
 
+	const initPort = e.ports[0];
+	if (!(initPort instanceof MessagePort)) {
+		return;
+	}
+
 	const existing = tabs.findIndex((t) => t.id === init.id);
 	if (existing !== -1) {
-		tabs.splice(existing, 1);
+		evictTab(tabs[existing]);
 	}
-	const tab = new ControllerReference(init.prefix, init.id, e.ports[0], owner);
+	const tab = new ControllerReference(init.prefix, init.id, initPort, owner);
 	tabs.push(tab);
 
 	const waiters = tabWaiters.get(init.id);
@@ -240,9 +250,15 @@ async function findTabForPath(
 	const tab = tabs.find((tab) => pathname.startsWith(tab.prefix));
 	if (tab) {
 		if (tab.owner !== null) {
-			const ownerClient = await clients.get(tab.owner).catch(() => undefined);
-			if (!ownerClient) {
-				evictTab(tab);
+			const now = Date.now();
+			if (now - tab.lastAliveAt >= OWNER_LIVENESS_TTL_MS) {
+				const ownerClient = await clients.get(tab.owner).catch(() => undefined);
+				if (!ownerClient) {
+					evictTab(tab);
+				} else {
+					tab.lastAliveAt = now;
+					return tab;
+				}
 			} else {
 				return tab;
 			}
@@ -325,20 +341,18 @@ export async function route(event: FetchEvent): Promise<Response> {
 		const rawheaders: RawHeaders = [...event.request.headers];
 
 		// The body as BYTES, so the transport knows how long it is.
-		// On Safari/Firefox `event.request.body` can be null even when a non-GET/HEAD
-		// request carries a body, so fall back to `arrayBuffer()` for those methods.
+		// Check method first so GET/HEAD never turn into buffered uploads even on
+		// engines where `event.request.body` is `undefined`. For non-GET/HEAD
+		// methods where `body` is null/undefined (Safari/Firefox), fall back to
+		// reading `arrayBuffer()` and keep empty buffers as `null`.
 		let requestBody: ArrayBuffer | null = null;
-		if (event.request.body !== null) {
-			requestBody = await event.request.arrayBuffer();
-		} else if (
-			event.request.method !== "GET" &&
-			event.request.method !== "HEAD"
-		) {
-			try {
+		const methodUpper = event.request.method.toUpperCase();
+		if (methodUpper !== "GET" && methodUpper !== "HEAD") {
+			if (event.request.body != null) {
+				requestBody = await event.request.arrayBuffer();
+			} else {
 				const buf = await event.request.arrayBuffer();
 				if (buf.byteLength > 0) requestBody = buf;
-			} catch {
-				requestBody = null;
 			}
 		}
 

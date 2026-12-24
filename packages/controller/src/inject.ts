@@ -14,8 +14,8 @@ import {
 	CookieJar,
 	getClient,
 	realmDocumentEventType,
-	SCRAMJETCLIENT,
 	ScramjetClient,
+	setClientLookupSecret,
 	setWasm,
 	Tap,
 	type ScramjetConfig,
@@ -206,16 +206,17 @@ type Init = {
 };
 
 export function load(init: Init) {
+	const lookupSecret =
+		(init.sjconfig as ScramjetConfig & { clientLookupSecret?: string })
+			.clientLookupSecret ?? init.prefix.href;
+	setClientLookupSecret(lookupSecret);
+
 	const sync = {
 		initHeaders: init.initHeaders,
 		referrer: init.referrer,
 		...(init.nonce === undefined ? {} : { nonce: init.nonce }),
 	};
-	const hooked =
-		getClient(globalThis) ??
-		(SCRAMJETCLIENT in globalThis
-			? ((globalThis as any)[SCRAMJETCLIENT] as ScramjetClient)
-			: undefined);
+	const hooked = getClient(globalThis);
 	if (hooked !== undefined) {
 		hooked.syncDocumentInit(sync);
 		wrappersByClient.get(hooked)?.onDocumentInit(init);
@@ -277,9 +278,7 @@ function borrowClient(init: Init): boolean {
 			}
 			if (!next) break;
 			ancestor = next;
-			const lender =
-				getClient(ancestor) ??
-				((ancestor as any)[SCRAMJETCLIENT] as ScramjetClient | undefined);
+			const lender = getClient(ancestor);
 			if (!lender) continue;
 			const client = lender.init.hookSubcontext(
 				globalThis as any,
@@ -310,20 +309,9 @@ class ExecutionContextWrapper {
 	// events stop firing once this page goes
 	private dependents = new Set<ExecutionContextWrapper>();
 
-	constructor(
-		public global: typeof globalThis,
-		public init: Init,
-		inherited?: ExecutionContextWrapper,
-	) {
-		// an initial blank, document-written or opened window reads the same jar
-		// as the window it came from
-		this.cookies = inherited?.cookies ?? new CookieMirror(new CookieJar());
-		this.cookieJar = this.cookies.jar;
-		this.originUrl = inherited?.originUrl;
-		if (!inherited) this.cookieJar.load(this.init.cookies);
-
+	private openTransport(inherited?: ExecutionContextWrapper): RemoteTransport {
 		const channel = new MessageChannel();
-		this.transport = new RemoteTransport(channel.port1, {
+		const transport = new RemoteTransport(channel.port1, {
 			cookies: {
 				apply: (update) => this.cookies.apply(update),
 				track: (entries, applied) => this.cookies.track(entries, applied),
@@ -347,6 +335,22 @@ class ExecutionContextWrapper {
 			},
 			[channel.port2],
 		);
+		return transport;
+	}
+
+	constructor(
+		public global: typeof globalThis,
+		public init: Init,
+		inherited?: ExecutionContextWrapper,
+	) {
+		// an initial blank, document-written or opened window reads the same jar
+		// as the window it came from
+		this.cookies = inherited?.cookies ?? new CookieMirror(new CookieJar());
+		this.cookieJar = this.cookies.jar;
+		this.originUrl = inherited?.originUrl;
+		if (!inherited) this.cookieJar.load(this.init.cookies);
+
+		this.transport = this.openTransport(inherited);
 
 		// a page that is hidden or gone cannot answer, so it stops holding up
 		// the responses that set cookies, and catches up with a snapshot when
@@ -406,14 +410,22 @@ class ExecutionContextWrapper {
 		const nextOrigin = originOfUrl(nextUrl);
 		if (prevOrigin !== nextOrigin) {
 			// Reused window navigated to a different origin (e.g. initial
-			// about:blank -> real page): detach from any shared mirror and load
-			// the new origin's scoped cookies before requesting a fresh snapshot.
+			// about:blank -> real page): detach from any shared mirror, open a
+			// fresh SW-authenticated transport channel when switching away from
+			// an already-bound origin, and load the new origin's scoped cookies.
 			const freshJar = new CookieJar();
 			freshJar.load(init.cookies);
 			this.cookies = new CookieMirror(freshJar);
 			this.cookieJar = freshJar;
 			this.client.context.cookieJar = freshJar;
 			this.originUrl = nextUrl;
+			if (prevOrigin !== null) {
+				const prevTransport = this.transport;
+				this.transport = this.openTransport();
+				this.client.init.transport = this.transport;
+				this.client.bare.transport = this.transport;
+				prevTransport.disconnect();
+			}
 			this.transport.setCookieReceiver(!this.hidden, this.originUrl);
 		} else if (nextUrl && !this.originUrl) {
 			this.originUrl = nextUrl;
@@ -437,9 +449,7 @@ class ExecutionContextWrapper {
 			isTopLevel = false;
 			let currentwin = this.global.window;
 			while (currentwin.parent !== currentwin) {
-				const currentclient =
-					getClient(currentwin) ??
-					((currentwin as any)[SCRAMJETCLIENT] as ScramjetClient | undefined);
+				const currentclient = getClient(currentwin);
 				if (!currentclient) {
 					currentwin = currentwin.parent.window;
 					continue;

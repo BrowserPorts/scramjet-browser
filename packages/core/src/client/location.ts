@@ -1,5 +1,6 @@
 import { ScramjetClient } from "@client/index";
 import { serializeOriginKey } from "@client/shared/postmessage";
+import { incumbentFor, interceptDepth } from "@client/shared/incumbency";
 import { Tap } from "@/Tap";
 import { iswindow } from "@client/entry";
 import {
@@ -216,8 +217,15 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 				if (args.length === 0) {
 					return Reflect_apply(target, self.location, args);
 				}
-				args[0] = client.rewriteUrl(args[0], { navigateType: "location" });
-				Reflect_apply(target, self.location, args);
+				const sender = incumbentFor(client, interceptDepth(client)) ?? client;
+				const rewritten = sender.rewriteUrl(args[0], {
+					navigateType: "location",
+					isIframe:
+						iswindow && typeof client.parentFrame() === "object"
+							? "1"
+							: undefined,
+				});
+				sender.navigateLocation(self.location, 1, rewritten);
 				Tap.dispatch(
 					client.hooks.lifecycle.navigate,
 					{
@@ -243,8 +251,15 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 				if (args.length === 0) {
 					return Reflect_apply(target, self.location, args);
 				}
-				args[0] = client.rewriteUrl(args[0], { navigateType: "location" });
-				Reflect_apply(target, self.location, args);
+				const sender = incumbentFor(client, interceptDepth(client)) ?? client;
+				const rewritten = sender.rewriteUrl(args[0], {
+					navigateType: "location",
+					isIframe:
+						iswindow && typeof client.parentFrame() === "object"
+							? "1"
+							: undefined,
+				});
+				sender.navigateLocation(self.location, 2, rewritten);
 				Tap.dispatch(
 					client.hooks.lifecycle.navigate,
 					{

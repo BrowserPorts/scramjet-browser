@@ -169,7 +169,7 @@ export function cookieDomainMatches(host: string, domain: string): boolean {
 }
 
 function canonicalCookieId(c: Cookie): string {
-	return `${c.hostOnly ? "H" : "D"}:${c.domain}@${c.path}@${c.name}`;
+	return JSON_stringify([c.hostOnly ? 1 : 0, c.domain, c.path, c.name]);
 }
 
 export class CookieJar implements CookieStore {
@@ -330,9 +330,33 @@ export class CookieJar implements CookieStore {
 			const prev = this.cookies[id];
 
 			// JS cannot overwrite or expire an existing HttpOnly cookie, and an
-			// insecure origin cannot overwrite or expire an existing Secure cookie.
+			// insecure origin cannot overwrite or expire any matching Secure cookie.
 			if (fromJs && prev?.httpOnly) continue;
-			if (!secureOrigin && prev?.secure) continue;
+			if (!secureOrigin) {
+				if (prev?.secure) continue;
+				let shadowsSecure = false;
+				let scanKey: string | undefined = requestHost;
+				while (scanKey !== undefined && !shadowsSecure) {
+					const bucket = this.byDomain.get(scanKey);
+					if (bucket) {
+						for (let b = 0; b < bucket.length; b++) {
+							const existing = bucket[b];
+							if (
+								existing.secure &&
+								existing.name === cookie.name &&
+								(!existing.hostOnly || scanKey === requestHost) &&
+								this.pathMatches(path, existing.path!)
+							) {
+								shadowsSecure = true;
+								break;
+							}
+						}
+					}
+					const dot = scanKey.indexOf(".");
+					scanKey = dot === -1 ? undefined : scanKey.slice(dot + 1);
+				}
+				if (shadowsSecure) continue;
+			}
 
 			if (deleteCookie) {
 				this.removeById(id);

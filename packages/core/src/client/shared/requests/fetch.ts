@@ -309,14 +309,16 @@ export default function (client: ScramjetClient, self: Self) {
 	const proxyUrlFor = (
 		n: Request,
 		overrideCredentials?: RequestCredentials,
+		overrideMode?: RequestMode,
 	): string | null => {
 		const url: string = n.url;
 		const isPrefixed = String_startsWith(url, client.context.prefix.href);
 		const credentialsChanged =
 			overrideCredentials !== undefined &&
 			overrideCredentials !== n.credentials;
+		const modeChanged = overrideMode !== undefined && overrideMode !== n.mode;
 
-		if (isPrefixed && !credentialsChanged) return null;
+		if (isPrefixed && !credentialsChanged && !modeChanged) return null;
 		const logical = isPrefixed ? client.unrewriteUrl(url) : url;
 		if (
 			!String_startsWith(logical, "http:") &&
@@ -327,27 +329,29 @@ export default function (client: ScramjetClient, self: Self) {
 		// a disturbed body is the native's to refuse, with its own TypeError
 		if (n.bodyUsed) return null;
 
+		const effectiveMode =
+			overrideMode ?? (n.mode === "navigate" ? "cors" : n.mode);
 		return client.rewriteUrl(logical, {
-			mode: n.mode === "navigate" ? "cors" : n.mode,
+			mode: effectiveMode,
 			credentials: overrideCredentials ?? n.credentials,
 		});
 	};
 
-	/**
-	 * `request` - read through the native, as `n` - at another URL.
-	 *
-	 * Or `request` itself when its signal has already been aborted and the
-	 * init leaves it in place, for the native to reject with the reason before
-	 * reading any of the body - which an open stream would otherwise never
-	 * finish giving up.
-	 */
 	const copyRequest = async (
 		request: Request,
 		n: Request,
 		url: string,
 		signalReplaced: boolean,
+		hasReplacementBody: boolean,
+		overrideSignal?: AbortSignal | null,
 	): Promise<Request> => {
-		if (!signalReplaced && new client.native.AbortSignal(n.signal).aborted) {
+		const effectiveSignal = signalReplaced
+			? (overrideSignal ?? null)
+			: n.signal;
+		if (
+			effectiveSignal &&
+			new client.native.AbortSignal(effectiveSignal).aborted
+		) {
 			return request;
 		}
 
@@ -366,10 +370,34 @@ export default function (client: ScramjetClient, self: Self) {
 			keepalive: n.keepalive,
 			signal: n.signal,
 		};
-		// buffered rather than handed over as a stream: a stream body needs
-		// `duplex: "half"`, which a keepalive request refuses outright and which
-		// Firefox does not support at all
-		if (n.body !== null) init.body = await n.blob();
+		// Skip consuming the source body when the caller supplies a replacement
+		// body, and race any inherited body read against the active AbortSignal.
+		if (!hasReplacementBody && n.body !== null) {
+			if (effectiveSignal) {
+				const nSig = new client.native.AbortSignal(effectiveSignal);
+				const nTarget = new client.native.EventTarget(effectiveSignal);
+				init.body = await new nativeGlobal.Promise<Blob>((resolve, reject) => {
+					const onAbort = () => reject(nSig.reason);
+					if (nSig.aborted) {
+						onAbort();
+						return;
+					}
+					nTarget.addEventListener("abort", onAbort, { once: true });
+					n.blob().then(
+						(b) => {
+							nTarget.removeEventListener("abort", onAbort);
+							resolve(b);
+						},
+						(err) => {
+							nTarget.removeEventListener("abort", onAbort);
+							reject(err);
+						},
+					);
+				});
+			} else {
+				init.body = await n.blob();
+			}
+		}
 
 		return new nativeGlobal.Request(url, init);
 	};
@@ -477,11 +505,19 @@ export default function (client: ScramjetClient, self: Self) {
 					const url = proxyUrlFor(
 						n,
 						init.credentials as RequestCredentials | undefined,
+						init.mode as RequestMode | undefined,
 					);
 					request =
 						url === null
 							? input
-							: await copyRequest(input, n, url, init.signal !== undefined);
+							: await copyRequest(
+									input,
+									n,
+									url,
+									init.signal !== undefined,
+									init.body !== undefined,
+									init.signal as AbortSignal | null | undefined,
+								);
 				}
 
 				if (isOpaqueWithIntegrity(request, init)) {
@@ -594,6 +630,39 @@ export default function (client: ScramjetClient, self: Self) {
 				const init = readRequestInit(requestInit, { construct: "Request" });
 				if (typeof input === "string") {
 					input = client.rewriteUrl(input, rewriteUrlOptionsForFetch(init));
+				} else if (
+					input &&
+					typeof input === "object" &&
+					client.box.instanceof(input, "Request")
+				) {
+					const n = new client.native.Request(input);
+					const nextUrl = proxyUrlFor(
+						n,
+						init.credentials as RequestCredentials | undefined,
+						init.mode as RequestMode | undefined,
+					);
+					if (
+						nextUrl !== null &&
+						(init.body !== undefined || n.body === null)
+					) {
+						// Refresh encoded proxy metadata synchronously when no existing
+						// body stream needs async buffering.
+						const merged: RequestInit = {
+							method: n.method,
+							headers: n.headers,
+							mode: n.mode === "navigate" ? undefined : n.mode,
+							credentials: n.credentials,
+							cache: n.cache,
+							redirect: n.redirect,
+							referrer: n.referrer,
+							referrerPolicy: n.referrerPolicy,
+							integrity: n.integrity,
+							keepalive: n.keepalive,
+							signal: n.signal,
+							...init,
+						};
+						return new this(nextUrl, merged);
+					}
 				}
 
 				// converted already, so the native reads nothing of the page's

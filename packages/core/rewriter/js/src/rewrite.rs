@@ -69,6 +69,12 @@ pub(crate) enum RewriteType<'alloc: 'data, 'data> {
 		ident: Atom<'data>,
 		tempvar: bool,
 	},
+	/// `location` in assignment destructuring -> `$sj_location:({set _(v){...}})._`
+	RebindLocationAssign {
+		ident: Atom<'data>,
+	},
+	/// `location` -> `({set _(v){$sj_tryset(location,"=",v)||(location=v)}})._`
+	LocationAssignTarget,
 	// `location` -> `cfg.templocid`
 	TempVar,
 
@@ -190,6 +196,10 @@ impl<'alloc: 'data, 'data> RewriteType<'alloc, 'data> {
 			Self::RebindProperty { ident, tempvar } => {
 				smallvec![change!(span, RebindProperty { ident, tempvar })]
 			}
+			Self::RebindLocationAssign { ident } => {
+				smallvec![change!(span, RebindLocationAssign { ident })]
+			}
+			Self::LocationAssignTarget => smallvec![change!(span, LocationAssignTarget)],
 			Self::TempVar => smallvec![change!(span, TempVar)],
 			Self::WrapProperty { enclose } => smallvec![
 				change!(span!(start), WrapPropertyLeft { enclose }),

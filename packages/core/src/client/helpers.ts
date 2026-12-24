@@ -8,7 +8,6 @@ import {
 	_Uint8Array,
 } from "@/shared/snapshot";
 import { isJavascriptUrl } from "@rewriters/javascript-url";
-import { SCRAMJETCLIENT } from "@/symbols";
 import { getClient, hasClient } from "./clients";
 // type-only: `client.ts` imports from here, and a value import would close the
 // cycle at runtime
@@ -102,11 +101,7 @@ export function openWindowSteps(
 	// i don't believe it's possible for a just-opened window to already have scramjet loaded but guard just in case
 	try {
 		void realwin.document;
-		if (
-			!hasClient(realwin) &&
-			!client.box.globals.has(realwin as Self) &&
-			(client.realm !== null || !(SCRAMJETCLIENT in realwin))
-		) {
+		if (!hasClient(realwin) && !client.box.globals.has(realwin as Self)) {
 			client.init.hookSubcontext(realwin as Self);
 		}
 		if (realmJsUrl) {

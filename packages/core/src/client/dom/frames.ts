@@ -13,7 +13,6 @@
 import { ScramjetClient } from "@client/index";
 import { hasClient } from "@client/clients";
 import { Arguments, Returns, Type } from "@client/webidl";
-import { SCRAMJETCLIENT } from "@/symbols";
 import { isCrossOriginTargetUrl, wrapWindowFor } from "@client/crossorigin";
 import {
 	String_charCodeAt,
@@ -35,11 +34,7 @@ export default function (client: ScramjetClient, self: Self) {
 		try {
 			// Reading `document` throws for a cross-origin window before we attempt to hook it
 			void realwin.document;
-			if (
-				!hasClient(realwin) &&
-				!client.box.globals.has(realwin as Self) &&
-				(client.realm !== null || !(SCRAMJETCLIENT in realwin))
-			) {
+			if (!hasClient(realwin) && !client.box.globals.has(realwin as Self)) {
 				client.init.hookSubcontext(realwin as Self, frame as HTMLIFrameElement);
 			}
 		} catch {

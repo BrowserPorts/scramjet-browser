@@ -73,7 +73,9 @@ function parseString(setCookieValue: string): ParsedCookie | null {
 				cookie.maxAge = Number(sideValue);
 			}
 		} else if (key === "domain") {
+			// RFC 6265 §5.2.3: a later empty Domain= resets any earlier Domain to host-only.
 			if (sideValue) cookie.domain = sideValue;
+			else delete cookie.domain;
 		} else if (key === "path") {
 			cookie.path = sideValue;
 		} else if (key === "secure") {

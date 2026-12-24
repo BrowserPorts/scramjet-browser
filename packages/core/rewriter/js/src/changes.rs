@@ -78,6 +78,10 @@ pub enum JsChangeType<'alloc: 'data, 'data> {
 		ident: Atom<'data>,
 		tempvar: bool,
 	},
+	RebindLocationAssign {
+		ident: Atom<'data>,
+	},
+	LocationAssignTarget,
 	TempVar,
 
 	WrapObjectAssignmentLeft {
@@ -232,6 +236,18 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 					LL::replace(transforms![&cfg.wrappropertybase, ident, ":", ident])
 				}
 			}
+			Ty::RebindLocationAssign { ident } => LL::replace(transforms![
+				&cfg.wrappropertybase,
+				ident,
+				":({set _(v){",
+				&cfg.trysetfn,
+				"(location,\"=\",v)||(location=v)}})._"
+			]),
+			Ty::LocationAssignTarget => LL::replace(transforms![
+				"({set _(v){",
+				&cfg.trysetfn,
+				"(location,\"=\",v)||(location=v)}})._"
+			]),
 			Ty::TempVar => LL::replace(transforms![&cfg.templocid]),
 			Ty::WrapObjectAssignmentLeft {
 				restids,

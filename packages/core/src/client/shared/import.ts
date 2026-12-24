@@ -162,6 +162,15 @@ export default function (client: ScramjetClient, self: Self) {
 						}
 						if (match?.url) return match.url.href;
 					}
+					if (
+						String_indexOf(url, ":") === -1 &&
+						!String_startsWith(url, "/") &&
+						!String_startsWith(url, ".")
+					) {
+						throw client.errors.typeError({
+							detail: `Failed to resolve module specifier '${url}'`,
+						});
+					}
 					return new _URL(url, base).href;
 				};
 				const resolveFn =
