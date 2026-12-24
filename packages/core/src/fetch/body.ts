@@ -187,7 +187,10 @@ function mustFailClosedXml(text: string, realm: boolean): boolean {
 	// allowing quoted `>` inside PUBLIC/SYSTEM literals before `[`.
 	if (/<!doctype(?:[^>"'[]|"[^"]*"|'[^']*')*\[/i.test(text)) return true;
 	if (/<\?xml-stylesheet\b/i.test(text)) return true;
-	if (/<\s*[a-zA-Z_][\w.-]*:script\b/i.test(text)) return true;
+	// Fail closed on any namespace-prefixed element (including non-ASCII XML
+	// name characters), because the non-namespace-aware XML rewriter compares
+	// full tag names and would miss `<h:script>`, `<h:iframe srcdoc=...>`, etc.
+	if (/<\s*[^\s/>"'=!?][^>\s/]*:[^\s/>]+/.test(text)) return true;
 	return false;
 }
 

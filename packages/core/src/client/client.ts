@@ -4,12 +4,7 @@ import {
 	RawHeaders,
 } from "@mercuryworkshop/proxy-transports";
 import { injectedAttribute } from "@/runtime-identity";
-import {
-	getClient,
-	getClientCrossBundle,
-	setClient,
-	setClientLookupSecret,
-} from "@client/clients";
+import { getClient, setClient } from "@client/clients";
 import { incumbentFor, interceptDepth } from "@client/shared/incumbency";
 import { IFACE_NAME } from "@client/iface";
 import {
@@ -121,8 +116,12 @@ export type ScramjetClientInit = {
 	initHeaders: RawHeaders;
 	/** document.referrer, for a document the proxy served. */
 	referrer?: string;
+	/** Embedder-realm cross-bundle lookup for an existing client on a Window or Document. */
+	resolveClient?: (key: object) => ScramjetClient | undefined;
+	/** Embedder-realm registration hook for a newly hooked Window or Document. */
+	registerClient?: (key: object, client: ScramjetClient) => void;
 	/** Invoked on the owning wrapper when a reused Window loads a new document. */
-	onDocumentReuse?: (init: { cookies?: string }) => void;
+	onDocumentReuse?: (init: { cookies?: string; originToken?: string }) => void;
 };
 
 export type ProxyCtx<
@@ -304,35 +303,42 @@ export type ScramjetModule = {
 	default: (client: ScramjetClient, self: GlobalThis) => void;
 };
 
-function findBox(global: Window, seen: Window[]): SingletonBox | null {
+function findBox(
+	global: Window,
+	seen: Window[],
+	resolveClient?: (key: object) => ScramjetClient | undefined,
+	skipSelf?: Window,
+): SingletonBox | null {
 	if (Array_includes(seen, global)) return null;
 	seen[seen.length] = global;
 
-	try {
-		const existing = getClientCrossBundle(global);
-		if (existing) return existing.box;
-	} catch {}
+	if (global !== skipSelf) {
+		try {
+			const existing = getClient(global) ?? resolveClient?.(global);
+			if (existing) return existing.box;
+		} catch {}
+	}
 
 	try {
-		const b = findBox(global.parent, seen);
+		const b = findBox(global.parent, seen, resolveClient, skipSelf);
 		if (b) return b;
 	} catch {}
 
 	try {
-		const b = findBox(global.top, seen);
+		const b = findBox(global.top, seen, resolveClient, skipSelf);
 		if (b) return b;
 	} catch {}
 
 	try {
 		if (global.opener) {
-			const b = findBox(global.opener, seen);
+			const b = findBox(global.opener, seen, resolveClient, skipSelf);
 			if (b) return b;
 		}
 	} catch {}
 
 	for (let i = 0; i < global.length; i++) {
 		try {
-			const b = findBox(global[i], seen);
+			const b = findBox(global[i], seen, resolveClient, skipSelf);
 			if (b) return b;
 		} catch {}
 	}
@@ -663,17 +669,21 @@ export class ScramjetClient {
 		Reflect_apply(this.nativeRevokeObjectUrlFn, this.nativeUrlCtor, [url]);
 	}
 
+	/** Intrinsic `%Object.prototype%` of `global`'s JS Realm, used to tell a reused Window apart from a new Realm sharing the same WindowProxy. */
+	readonly realmProto: object | null;
+
 	constructor(
 		public global: GlobalThis,
 		public init: ScramjetClientInit,
 	) {
-		const cfg = init.context.config as {
-			clientLookupSecret?: string;
-			documentHandoffSecret?: string;
-		};
-		setClientLookupSecret(cfg.clientLookupSecret, cfg.documentHandoffSecret);
-
-		if (getClientCrossBundle(global)) {
+		this.realmProto =
+			(global as unknown as { Object?: { prototype?: object } }).Object
+				?.prototype ?? null;
+		const existing = getClient(global) ?? init.resolveClient?.(global);
+		if (
+			existing &&
+			(this.realmProto === null || existing.realmProto === this.realmProto)
+		) {
 			dbg.error(
 				"attempted to initialize a scramjet client, but one is already loaded - this is very bad",
 			);
@@ -681,7 +691,12 @@ export class ScramjetClient {
 		}
 
 		if (iswindow) {
-			const b = findBox(global as unknown as Window, []);
+			const b = findBox(
+				global as unknown as Window,
+				[],
+				init.resolveClient,
+				global as unknown as Window,
+			);
 			if (b) {
 				this.box = b;
 			}
@@ -750,9 +765,11 @@ export class ScramjetClient {
 			this.realm = new RealmSupport(this, eventType);
 		}
 
-		setClient(global, this, true);
+		setClient(global, this);
+		init.registerClient?.(global, this);
 		if (iswindow) {
 			setClient(global.document, this);
+			init.registerClient?.(global.document, this);
 		}
 
 		this.indirectEval = createIndirectEval(this);
@@ -822,6 +839,7 @@ export class ScramjetClient {
 		referrer?: string;
 		cookies?: string;
 		nonce?: string;
+		originToken?: string;
 	}) {
 		this.initHeaders = ScramjetHeaders.fromRawHeaders(init.initHeaders);
 		if (iswindow) {
@@ -838,6 +856,7 @@ export class ScramjetClient {
 			if (doc) {
 				this.box.documents.set(doc, this);
 				setClient(doc, this);
+				this.init.registerClient?.(doc, this);
 				// Remove any bootstrap scripts via native querySelectorAll (the
 				// intercepted querySelectorAll hides internal attributes on reused
 				// windows such as about:blank -> srcdoc).
@@ -863,7 +882,10 @@ export class ScramjetClient {
 		// A new document brings its own policy and nonce
 		this.context.nonce = init.nonce;
 		if (this.init.onDocumentReuse) {
-			this.init.onDocumentReuse({ cookies: init.cookies });
+			this.init.onDocumentReuse({
+				cookies: init.cookies,
+				originToken: init.originToken,
+			});
 		} else if (init.cookies !== undefined) {
 			this.context.cookieJar.load(init.cookies);
 		}

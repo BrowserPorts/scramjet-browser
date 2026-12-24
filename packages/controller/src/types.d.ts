@@ -33,7 +33,7 @@ export type TransferResponse = {
 
 export type InitRemoteTransportArg =
 	| MessagePort
-	| { port: MessagePort; sourceUrl?: string };
+	| { port: MessagePort; sourceUrl?: string; originToken?: string };
 
 export type Controllerbound = {
 	ready: [];

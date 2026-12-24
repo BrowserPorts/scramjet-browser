@@ -29,19 +29,27 @@ export default function (client: ScramjetClient, self: Self) {
 		}
 		const nReq = new client.native.Request(request);
 		const url: string = nReq.url;
+		const pending = client.box.requestOverrides.get(request);
+		const isPrefixed = String_startsWith(url, client.context.prefix.href);
+		const logical = isPrefixed ? client.unrewriteUrl(url) : url;
 		if (
-			!String_startsWith(url, client.context.prefix.href) &&
-			(String_startsWith(url, "http:") || String_startsWith(url, "https:"))
+			(!isPrefixed || pending !== undefined) &&
+			(String_startsWith(logical, "http:") ||
+				String_startsWith(logical, "https:"))
 		) {
+			const effectiveMode =
+				pending?.mode ?? (nReq.mode === "navigate" ? "cors" : nReq.mode);
+			const effectiveCreds = pending?.credentials ?? nReq.credentials;
 			return new nGlobal.Request(
-				client.rewriteUrl(url, {
-					mode: nReq.mode === "navigate" ? "cors" : nReq.mode,
-					credentials: nReq.credentials,
+				client.rewriteUrl(logical, {
+					mode: effectiveMode,
+					credentials: effectiveCreds,
 				}),
 				{
 					method: nReq.method,
 					headers: nReq.headers,
-					credentials: nReq.credentials,
+					mode: effectiveMode,
+					credentials: effectiveCreds,
 					cache: nReq.cache,
 					redirect: nReq.redirect,
 					referrer: nReq.referrer,
@@ -51,6 +59,30 @@ export default function (client: ScramjetClient, self: Self) {
 			);
 		}
 		return request;
+	};
+
+	const modeOf = (request: RequestInfo): string => {
+		if (typeof request === "string") return "cors";
+		return (
+			client.box.requestOverrides.get(request)?.mode ??
+			new client.native.Request(request).mode
+		);
+	};
+
+	const isCrossOriginHttp = (rawUrl: string): boolean => {
+		let target: URL;
+		try {
+			const logical = String_startsWith(rawUrl, client.context.prefix.href)
+				? client.unrewriteUrl(rawUrl)
+				: rawUrl;
+			target = new _URL(logical);
+		} catch {
+			return false;
+		}
+		if (target.protocol !== "http:" && target.protocol !== "https:") {
+			return false;
+		}
+		return target.origin !== client.siteOrigin;
 	};
 
 	/** The request's method, without going near a page-visible accessor. */
@@ -219,8 +251,24 @@ export default function (client: ScramjetClient, self: Self) {
 		}
 		const responses = await Promise_all(fetches);
 
-		for (const response of drain(responses)) {
-			const status = new client.native.Response(response).status;
+		for (let i = 0; i < responses.length; i++) {
+			const response = responses[i];
+			const nResp = new client.native.Response(response);
+			const status = nResp.status;
+
+			// Cross-origin `no-cors` responses are opaque (status 0) in browsers,
+			// which Cache.add/addAll always rejects as a TypeError.
+			if (
+				modeOf(requests[i]) === "no-cors" &&
+				(isCrossOriginHttp(realUrl(requests[i])) ||
+					isCrossOriginHttp(nResp.url))
+			) {
+				throw client.errors.typeError({
+					execute: method,
+					on: "Cache",
+					detail: "Request failed",
+				});
+			}
 
 			// `status` through the native rather than `ok`, which is a
 			// page-replaceable accessor on `Response.prototype`. 206 is inside

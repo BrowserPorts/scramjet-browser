@@ -105,6 +105,20 @@ function applyDocumentPolicy(
 	headers.set("Cache-Control", "private, no-store");
 }
 
+function isCrossOriginRequest(
+	request: ScramjetFetchRequest,
+	parsed: ScramjetFetchParsed,
+	handler: ScramjetFetchHandler,
+): { crossOrigin: boolean; initiator: URL | undefined } {
+	const initiator = resolveFetchInitiatorUrl(request, parsed, handler);
+	const crossOrigin =
+		parsed.opaqueInitiator ||
+		parsed.redirectTainted ||
+		(!!initiator &&
+			(initiator.origin === "null" || initiator.origin !== parsed.url.origin));
+	return { crossOrigin, initiator };
+}
+
 function passesCorsCheck(
 	request: ScramjetFetchRequest,
 	parsed: ScramjetFetchParsed,
@@ -114,13 +128,12 @@ function passesCorsCheck(
 	if (request.rawDestination !== "") return true;
 	const mode = computeFetchMode(request, parsed);
 	if (mode !== "cors" && mode !== "same-origin") return true;
-	const initiator = resolveFetchInitiatorUrl(request, parsed, handler);
-	const isCrossOrigin =
-		parsed.opaqueInitiator ||
-		parsed.redirectTainted ||
-		(!!initiator &&
-			(initiator.origin === "null" || initiator.origin !== parsed.url.origin));
-	if (!isCrossOrigin) return true;
+	const { crossOrigin, initiator } = isCrossOriginRequest(
+		request,
+		parsed,
+		handler,
+	);
+	if (!crossOrigin) return true;
 	if (mode === "same-origin") return false;
 
 	const originValue =
@@ -268,6 +281,24 @@ export async function doHandleFetch(
 	// ones) without an explicit Access-Control-Allow-Origin opt-in.
 	if (!passesCorsCheck(request, parsed, handler, response.rawHeaders)) {
 		throw new TypeError("Failed to fetch (CORS check failed)");
+	}
+
+	// Enforce cross-origin `no-cors` response opacity server-side for plain
+	// empty-destination requests (no `$dest` subresource stamp): never deliver
+	// the cross-origin body or response headers to the renderer (closing bypasses
+	// such as Cache.add or direct SW fetches).
+	if (
+		request.rawDestination === "" &&
+		parsed.destination === "" &&
+		computeFetchMode(request, parsed) === "no-cors" &&
+		isCrossOriginRequest(request, parsed, handler).crossOrigin
+	) {
+		return {
+			body: "",
+			headers: new ScramjetHeaders(),
+			status: 200,
+			statusText: "",
+		};
 	}
 
 	const responseHeaders = await rewriteResponseHeaders(

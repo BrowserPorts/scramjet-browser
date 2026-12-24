@@ -11,10 +11,14 @@ addEventListener("message", (e) => {
 		e.data.$sw$initRemoteTransport &&
 		typeof e.data.$sw$initRemoteTransport == "object"
 	) {
-		const { port, prefix } = e.data.$sw$initRemoteTransport;
+		const { port, prefix, originToken } = e.data.$sw$initRemoteTransport;
 		if (!(port instanceof MessagePort) || typeof prefix !== "string") {
 			return;
 		}
+		const safeOriginToken =
+			typeof originToken === "string" && originToken.length > 0
+				? originToken
+				: undefined;
 		const source = (e as ExtendableMessageEvent).source;
 		let sourceUrl: string | undefined;
 		if (source && "url" in source && typeof source.url === "string") {
@@ -51,7 +55,11 @@ addEventListener("message", (e) => {
 				console.error("No relevant controller found for transport init");
 				return;
 			}
-			tab.rpc.call("initRemoteTransport", { port, sourceUrl }, [port]);
+			tab.rpc.call(
+				"initRemoteTransport",
+				{ port, sourceUrl, originToken: safeOriginToken },
+				[port],
+			);
 		});
 		(e as ExtendableMessageEvent).waitUntil(pending);
 	}

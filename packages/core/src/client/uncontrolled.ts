@@ -518,7 +518,7 @@ function startSubresourceFetch(
 
 	client.box.relayedPerformanceUrls.add(proxyUrl);
 	Promise_then(
-		controlledNative.fetch(proxyUrl),
+		controlledNative.fetch(proxyUrl, { mode }),
 		async (resp: Response) => {
 			if (currentGeneration(element, attr) !== gen) return;
 			const nResp = new controlled.native.Response(resp);

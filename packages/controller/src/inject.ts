@@ -12,11 +12,9 @@ import { CONTROLLERFRAME } from "./symbols";
 import type { SerializedCookieSyncEntry } from "./types";
 import {
 	CookieJar,
-	dispatchDocumentHandoff,
-	getClientCrossBundle,
+	getClient,
 	realmDocumentEventType,
 	ScramjetClient,
-	setClientLookupSecret,
 	setWasm,
 	Tap,
 	type ScramjetConfig,
@@ -65,9 +63,59 @@ const sw = nativeServiceWorkerController(globalThis);
 
 const EventTarget_addEventListener = EventTarget.prototype.addEventListener;
 const EventTarget_dispatchEvent = EventTarget.prototype.dispatchEvent;
+const Event_preventDefault = Event.prototype.preventDefault;
+const Event_stopImmediatePropagation = Event.prototype.stopImmediatePropagation;
+const NativeCustomEvent =
+	typeof CustomEvent === "function" ? CustomEvent : null;
+const CustomEvent_detail =
+	typeof CustomEvent === "function"
+		? Object.getOwnPropertyDescriptor(CustomEvent.prototype, "detail")?.get
+		: undefined;
+const Object_create = Object.create;
+const Object_getPrototypeOf = Object.getPrototypeOf;
 const Window_opener =
 	Object.getOwnPropertyDescriptor(window, "opener")?.get ??
 	Object.getOwnPropertyDescriptor(Window.prototype, "opener")?.get;
+
+// Fixed one-way event used ONLY as a fallback for cross-origin reused popups
+// whose trapped `opener` hides the embedder Frame. Carries only a single-use
+// controller-issued originToken; the owning wrapper looks up all authoritative
+// document metadata from the embedder Frame and never returns ScramjetClient.
+const POPUP_HANDOFF_EVENT = "__sj_doc_handoff";
+
+function makeNullProtoEventInit(
+	detail: object,
+	cancelable: boolean,
+): CustomEventInit {
+	const init = Object_create(null) as Record<string, unknown>;
+	init.bubbles = false;
+	init.cancelable = cancelable;
+	init.composed = false;
+	init.detail = detail;
+	return init as CustomEventInit;
+}
+
+function readWindowGetters(refWin: Window) {
+	const winProto = (refWin as unknown as { Window?: typeof Window }).Window
+		?.prototype;
+	return {
+		frameElement:
+			Object.getOwnPropertyDescriptor(refWin, "frameElement")?.get ??
+			(winProto
+				? Object.getOwnPropertyDescriptor(winProto, "frameElement")?.get
+				: undefined),
+		parent:
+			Object.getOwnPropertyDescriptor(refWin, "parent")?.get ??
+			(winProto
+				? Object.getOwnPropertyDescriptor(winProto, "parent")?.get
+				: undefined),
+		opener:
+			Object.getOwnPropertyDescriptor(refWin, "opener")?.get ??
+			(winProto
+				? Object.getOwnPropertyDescriptor(winProto, "opener")?.get
+				: undefined),
+	};
+}
 
 function originOfUrl(url: string | undefined): string | null {
 	if (!url) return null;
@@ -94,19 +142,29 @@ function originOfUrl(url: string | undefined): string | null {
  * realm as the page that opened it does.
  */
 function controllerFrameAbove(win: Window): Frame | undefined {
-	// This window has not been hooked yet, so its own accessor is the browser's.
-	// Firefox/Safari define `frameElement` on `Window.prototype` rather than as an own property.
-	const read =
-		Object.getOwnPropertyDescriptor(win, "frameElement")?.get ??
-		Object.getOwnPropertyDescriptor(Window.prototype, "frameElement")?.get;
-	if (typeof read !== "function") return undefined;
+	// `window.top` is [LegacyUnforgeable], so for any iframe (even an already
+	// hooked reused window!) `win.top` is the unhooked embedder Window whose
+	// `frameElement` and `parent` accessors are genuine browser natives.
+	let getters = readWindowGetters(win);
+	try {
+		const realTop = win.top;
+		if (realTop && realTop !== win) {
+			getters = readWindowGetters(realTop);
+		}
+	} catch {
+		// cross-origin top; fall back to `win`'s own getters
+	}
+	if (typeof getters.frameElement !== "function") return undefined;
 	let current: Window = win;
 	for (let depth = 0; depth < 64; depth++) {
 		let parent: Window;
 		let element: unknown;
 		try {
-			parent = current.parent;
-			element = Reflect.apply(read, current, []);
+			parent =
+				typeof getters.parent === "function"
+					? (Reflect.apply(getters.parent, current, []) as Window)
+					: current.parent;
+			element = Reflect.apply(getters.frameElement, current, []);
 		} catch {
 			// A parent in another origin has nothing to read
 			return undefined;
@@ -119,11 +177,22 @@ function controllerFrameAbove(win: Window): Frame | undefined {
 			// The top of a tree that no controller frame holds: a window another opened goes on from its opener
 			let opener: Window | null;
 			try {
-				opener = current.opener as Window | null;
+				opener =
+					typeof getters.opener === "function"
+						? (Reflect.apply(getters.opener, current, []) as Window | null)
+						: (current.opener as Window | null);
 			} catch {
 				return undefined;
 			}
 			if (!opener || opener === current) return undefined;
+			try {
+				const openerTop = opener.top;
+				if (openerTop && openerTop !== opener) {
+					getters = readWindowGetters(openerTop);
+				}
+			} catch {
+				// keep current getters
+			}
 			current = opener;
 			continue;
 		}
@@ -203,27 +272,46 @@ type Init = {
 	referrer?: string;
 	/** The nonce of the document's content security policy, in realm mode */
 	nonce?: string;
+	/** Single-use controller-issued token binding this document's authoritative origin. */
+	originToken?: string;
 };
 
 export function load(init: Init) {
-	const cfg = init.sjconfig as ScramjetConfig & {
-		clientLookupSecret?: string;
-		documentHandoffSecret?: string;
-	};
-	setClientLookupSecret(cfg.clientLookupSecret, cfg.documentHandoffSecret);
-
+	const controllerFrame = controllerFrameAbove(window);
+	const currentRealmProto = Object_getPrototypeOf({}) as object;
 	const sync = {
 		initHeaders: init.initHeaders,
 		referrer: init.referrer,
 		cookies: init.cookies,
+		originToken: init.originToken,
 		...(init.nonce === undefined ? {} : { nonce: init.nonce }),
 	};
-	if (dispatchDocumentHandoff(globalThis, sync)) {
+	const candidate =
+		getClient(globalThis) ?? controllerFrame?.getClient(globalThis);
+	if (candidate !== undefined && candidate.realmProto === currentRealmProto) {
+		candidate.syncDocumentInit(sync);
 		return;
+	}
+	// Fallback for cross-origin reused `window.open()` popups whose trapped
+	// `opener` hides `controllerFrame`: pass ONLY the single-use `originToken`
+	// through a one-way cancelable event. The owning wrapper looks up all
+	// authoritative metadata from `controllerFrame` and never returns a client.
+	if (init.originToken && NativeCustomEvent) {
+		const detail = Object_create(null) as { token: string; nonce?: string };
+		detail.token = init.originToken;
+		if (init.nonce !== undefined) detail.nonce = init.nonce;
+		const delivered = !EventTarget_dispatchEvent.call(
+			globalThis,
+			new NativeCustomEvent(
+				POPUP_HANDOFF_EVENT,
+				makeNullProtoEventInit(detail, true),
+			),
+		);
+		if (delivered) return;
 	}
 	if (init.sjconfig.flags.realmExecution) {
 		// Fallback for realm mode when a parent runtime booted with a realm event
-		// type but without a shared document handoff secret.
+		// type and no embedder Frame was reachable.
 		const eventType = init.sjconfig.realm?.eventType;
 		if (typeof eventType === "string" && eventType !== "") {
 			const delivered = !EventTarget_dispatchEvent.call(
@@ -243,7 +331,7 @@ export function load(init: Init) {
 		// document made inside one: a srcdoc frame in an about:blank frame asks
 		// the origin server for it and gets nothing. A page with a client made
 		// that document, and hooks it the way it hooks a frame it reaches into
-		if (borrowClient(init)) return;
+		if (borrowClient(init, controllerFrame)) return;
 		throw new Error("WASM not found in global scope!");
 	}
 	const wasm = Uint8Array.from(atob(String(slot[wasmNamespace])), (c) =>
@@ -252,7 +340,7 @@ export function load(init: Init) {
 	delete slot[wasmNamespace];
 	setWasm(wasm);
 
-	new ExecutionContextWrapper(globalThis, init);
+	new ExecutionContextWrapper(globalThis, init, undefined, controllerFrame);
 }
 
 /**
@@ -260,7 +348,7 @@ export function load(init: Init) {
  * reports whether one did. An ancestor of another origin cannot be read, and
  * ends the search.
  */
-function borrowClient(init: Init): boolean {
+function borrowClient(init: Init, controllerFrame?: Frame): boolean {
 	try {
 		let ancestor: Window = window;
 		for (let depth = 0; depth < 64; depth++) {
@@ -275,7 +363,8 @@ function borrowClient(init: Init): boolean {
 			}
 			if (!next) break;
 			ancestor = next;
-			const lender = getClientCrossBundle(ancestor);
+			const lender =
+				getClient(ancestor) ?? controllerFrame?.getClient(ancestor);
 			if (!lender) continue;
 			const client = lender.init.hookSubcontext(
 				globalThis as any,
@@ -286,6 +375,7 @@ function borrowClient(init: Init): boolean {
 				initHeaders: init.initHeaders,
 				referrer: init.referrer,
 				cookies: init.cookies,
+				originToken: init.originToken,
 				...(init.nonce === undefined ? {} : { nonce: init.nonce }),
 			});
 			return true;
@@ -302,13 +392,17 @@ class ExecutionContextWrapper {
 	cookieJar: CookieJar;
 	transport: RemoteTransport;
 	originUrl: string | undefined;
+	controllerFrame: Frame | undefined;
 	private hidden = false;
 	private inheritedFrom: ExecutionContextWrapper | undefined;
 	// contexts inherited from this one run in this realm, so their own page
 	// events stop firing once this page goes
 	private dependents = new Set<ExecutionContextWrapper>();
 
-	private openTransport(inherited?: ExecutionContextWrapper): RemoteTransport {
+	private openTransport(
+		inherited?: ExecutionContextWrapper,
+		originToken?: string,
+	): RemoteTransport {
 		const channel = new MessageChannel();
 		const transport = new RemoteTransport(channel.port1, {
 			cookies: {
@@ -316,10 +410,13 @@ class ExecutionContextWrapper {
 				track: (entries, applied) => this.cookies.track(entries, applied),
 			},
 		});
+		// Prefer this window's own ServiceWorker controller so `event.source.url`
+		// reflects this window, and pass any single-use controller-issued
+		// `originToken` so reused cross-origin windows bind to their new origin.
 		const controller =
+			nativeServiceWorkerController(this.global) ??
 			sw ??
-			nativeServiceWorkerController(inherited?.global) ??
-			nativeServiceWorkerController(this.global);
+			nativeServiceWorkerController(inherited?.global);
 		if (!controller) {
 			console.warn(
 				"[scramjet] no service worker controller available for remote transport",
@@ -330,6 +427,7 @@ class ExecutionContextWrapper {
 				$sw$initRemoteTransport: {
 					port: channel.port2,
 					prefix: this.init.prefix.href,
+					...(originToken ? { originToken } : {}),
 				},
 			},
 			[channel.port2],
@@ -341,7 +439,12 @@ class ExecutionContextWrapper {
 		public global: typeof globalThis,
 		public init: Init,
 		inherited?: ExecutionContextWrapper,
+		controllerFrame?: Frame,
 	) {
+		this.controllerFrame =
+			controllerFrame ??
+			inherited?.controllerFrame ??
+			controllerFrameAbove(global as unknown as Window);
 		// an initial blank, document-written or opened window reads the same jar
 		// as the window it came from
 		this.cookies = inherited?.cookies ?? new CookieMirror(new CookieJar());
@@ -350,7 +453,7 @@ class ExecutionContextWrapper {
 		this.inheritedFrom = inherited;
 		if (!inherited) this.cookieJar.load(this.init.cookies);
 
-		this.transport = this.openTransport(inherited);
+		this.transport = this.openTransport(inherited, this.init.originToken);
 
 		// a page that is hidden or gone cannot answer, so it stops holding up
 		// the responses that set cookies, and catches up with a snapshot when
@@ -385,6 +488,43 @@ class ExecutionContextWrapper {
 			"pageshow",
 			onPageShow as EventListener,
 		);
+		if (this.controllerFrame && CustomEvent_detail) {
+			const frame = this.controllerFrame;
+			EventTarget_addEventListener.call(
+				this.global,
+				POPUP_HANDOFF_EVENT,
+				((ev: Event) => {
+					let detail: unknown;
+					try {
+						detail = Reflect.apply(CustomEvent_detail, ev, []);
+					} catch {
+						return;
+					}
+					if (
+						!detail ||
+						typeof detail !== "object" ||
+						Object_getPrototypeOf(detail) !== null
+					) {
+						return;
+					}
+					const token = (detail as { token?: unknown }).token;
+					if (typeof token !== "string" || !token) return;
+					const authoritative = frame.consumeDocumentHandoff(token);
+					if (!authoritative) return;
+					Event_preventDefault.call(ev);
+					Event_stopImmediatePropagation.call(ev);
+					const nonce = (detail as { nonce?: unknown }).nonce;
+					this.client.syncDocumentInit({
+						initHeaders: authoritative.initHeaders,
+						referrer: authoritative.referrer,
+						cookies: authoritative.cookies,
+						originToken: token,
+						...(typeof nonce === "string" ? { nonce } : {}),
+					});
+				}) as EventListener,
+				true,
+			);
+		}
 
 		this.injectScramjet();
 		this.originUrl = this.readLogicalUrl() ?? this.originUrl;
@@ -403,7 +543,7 @@ class ExecutionContextWrapper {
 		return undefined;
 	}
 
-	onDocumentInit(cookies?: string): void {
+	onDocumentInit(cookies?: string, originToken?: string): void {
 		const nextUrl = this.readLogicalUrl();
 		const prevOrigin = originOfUrl(this.originUrl);
 		const nextOrigin = originOfUrl(nextUrl);
@@ -411,8 +551,8 @@ class ExecutionContextWrapper {
 			// Reused window navigated to a different origin (e.g. initial
 			// about:blank -> real page, or inherited opener origin -> cross-origin
 			// popup): detach from any shared mirror and opener dependent set, open
-			// a fresh SW-authenticated transport channel when switching away from an
-			// already-bound origin, and load the new origin's scoped cookies.
+			// a fresh SW-authenticated transport channel bound via `originToken`,
+			// and load the new origin's scoped cookies.
 			this.inheritedFrom?.dependents.delete(this);
 			this.inheritedFrom = undefined;
 			const freshJar = new CookieJar();
@@ -421,9 +561,9 @@ class ExecutionContextWrapper {
 			this.cookieJar = freshJar;
 			this.client.context.cookieJar = freshJar;
 			this.originUrl = nextUrl;
-			if (prevOrigin !== null) {
+			if (prevOrigin !== null || originToken) {
 				const prevTransport = this.transport;
-				this.transport = this.openTransport();
+				this.transport = this.openTransport(undefined, originToken);
 				this.client.init.transport = this.transport;
 				this.client.bare.transport = this.transport;
 				prevTransport.disconnect();
@@ -454,24 +594,11 @@ class ExecutionContextWrapper {
 		let isTopLevel = true;
 		if (!controllerFrame) {
 			isTopLevel = false;
-			let currentwin = this.global.window;
-			while (currentwin.parent !== currentwin) {
-				const currentclient = getClientCrossBundle(currentwin);
-				if (!currentclient) {
-					currentwin = currentwin.parent.window;
-					continue;
-				}
-				const currentFrame = new currentclient.native.window(currentwin)
-					.frameElement;
-				if (currentFrame && currentFrame[CONTROLLERFRAME]) {
-					controllerFrame = currentFrame[CONTROLLERFRAME];
-					break;
-				}
-				currentwin = currentwin.parent.window;
-			}
-			if (!controllerFrame && this.init.sjconfig.flags.realmExecution) {
-				controllerFrame = controllerFrameAbove(this.global.window);
-			}
+			controllerFrame =
+				this.controllerFrame ?? controllerFrameAbove(this.global.window);
+		}
+		if (controllerFrame) {
+			this.controllerFrame = controllerFrame;
 		}
 		const context: ScramjetContext = {
 			config: this.init.sjconfig,
@@ -510,15 +637,19 @@ class ExecutionContextWrapper {
 						// browser's referrer, not this document's, and has no document policy nonce yet
 						referrer: undefined,
 						nonce: undefined,
+						originToken: undefined,
 					},
 					this,
+					this.controllerFrame,
 				);
 				return context.client;
 			},
 			initHeaders: this.init.initHeaders,
 			referrer: this.init.referrer,
-			onDocumentReuse: ({ cookies }) => {
-				this.onDocumentInit(cookies);
+			resolveClient: (key) => this.controllerFrame?.getClient(key),
+			registerClient: (key, c) => this.controllerFrame?.setClient(key, c),
+			onDocumentReuse: ({ cookies, originToken }) => {
+				this.onDocumentInit(cookies, originToken);
 			},
 		});
 		const frameInitContext = {

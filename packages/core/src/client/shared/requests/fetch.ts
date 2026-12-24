@@ -733,6 +733,17 @@ export default function (client: ScramjetClient, self: Self) {
 					? client.unrewriteUrl(referrer)
 					: referrer;
 			}
+
+			@Returns("Request")
+			@Arguments()
+			clone(): Request {
+				const cloned = super.clone();
+				const pending = client.box.requestOverrides.get(this);
+				if (pending) {
+					client.box.requestOverrides.set(cloned, pending);
+				}
+				return cloned;
+			}
 		},
 	);
 	client.Intercept(

@@ -416,6 +416,7 @@ function filterCookieEntriesForChannel(
 				const delCookie =
 					`${parsed.name}=; Path=${path}` +
 					(strippedDomain ? `; Domain=${strippedDomain}` : "") +
+					(parsed.partitioned ? "; Secure; Partitioned" : "") +
 					"; Max-Age=0";
 				out.push({ url: entry.url, cookie: delCookie });
 			} else {
@@ -629,8 +630,11 @@ export class Controller {
 			});
 			const port = arg instanceof MessagePort ? arg : arg.port;
 			const sourceUrl = arg instanceof MessagePort ? undefined : arg.sourceUrl;
-			let derivedOriginUrl: string | undefined;
-			if (sourceUrl) {
+			const originToken =
+				arg instanceof MessagePort ? undefined : arg.originToken;
+			let derivedOriginUrl: string | undefined =
+				this.consumeDocumentOriginToken(originToken);
+			if (!derivedOriginUrl && sourceUrl) {
 				try {
 					const parsed = new URL(sourceUrl);
 					const frame = this.frames.find((f) =>
@@ -648,6 +652,83 @@ export class Controller {
 			this.attachTransportPort(port, false, undefined, derivedOriginUrl);
 		},
 	};
+
+	private documentOriginTokens = new Map<
+		string,
+		{
+			originUrl: string;
+			initHeaders: RawHeaders;
+			referrer?: string;
+			cookies: string;
+			expiresAt: number;
+		}
+	>();
+
+	/**
+	 * Issues a single-use token binding a newly served HTTP(S) HTML document to
+	 * its authoritative origin and response metadata for reused-window handoff
+	 * and fresh transport channel binding.
+	 */
+	issueDocumentOriginToken(entry: {
+		originUrl: string;
+		initHeaders: RawHeaders;
+		referrer?: string;
+		cookies: string;
+	}): string {
+		const now = Date.now();
+		if (this.documentOriginTokens.size >= 512) {
+			for (const [k, v] of this.documentOriginTokens) {
+				if (v.expiresAt <= now) this.documentOriginTokens.delete(k);
+			}
+			while (this.documentOriginTokens.size >= 512) {
+				const oldest = this.documentOriginTokens.keys().next().value;
+				if (oldest === undefined) break;
+				this.documentOriginTokens.delete(oldest);
+			}
+		}
+		const token = makeId();
+		this.documentOriginTokens.set(token, {
+			...entry,
+			expiresAt: now + 60_000,
+		});
+		return token;
+	}
+
+	/**
+	 * Reads the authoritative document metadata for a handoff token without
+	 * consuming its transport-binding grant (consumed on `initRemoteTransport`).
+	 */
+	peekDocumentOriginHandoff(token: string | undefined): {
+		originUrl: string;
+		initHeaders: RawHeaders;
+		referrer?: string;
+		cookies: string;
+	} | null {
+		if (typeof token !== "string" || !token) return null;
+		const entry = this.documentOriginTokens.get(token);
+		if (!entry) return null;
+		if (entry.expiresAt <= Date.now()) {
+			this.documentOriginTokens.delete(token);
+			return null;
+		}
+		return {
+			originUrl: entry.originUrl,
+			initHeaders: entry.initHeaders,
+			referrer: entry.referrer,
+			cookies: entry.cookies,
+		};
+	}
+
+	private consumeDocumentOriginToken(
+		token: string | undefined,
+	): string | undefined {
+		if (typeof token !== "string" || !token) return undefined;
+		const entry = this.documentOriginTokens.get(token);
+		if (!entry) return undefined;
+		this.documentOriginTokens.delete(token);
+		if (entry.expiresAt <= Date.now()) return undefined;
+		return parseHttpOriginUrl(entry.originUrl)?.href ?? undefined;
+	}
 
 	private detachTransportChannel(channel: TransportChannel): void {
 		if (!this.transportChannels.delete(channel)) return;
@@ -874,15 +955,6 @@ export class Controller {
 			this.scramjetConfig,
 			init.scramjetConfig || {},
 		) as ScramjetConfig;
-		// Per-controller random secrets for private cross-bundle boot lookup and
-		// one-way reused-window document handoff (never exposed in URLs, headers,
-		// DOM attributes, or window properties).
-		const secretConfig = this.scramjetConfig as ScramjetConfig & {
-			clientLookupSecret?: string;
-			documentHandoffSecret?: string;
-		};
-		secretConfig.clientLookupSecret ??= makeId();
-		secretConfig.documentHandoffSecret ??= makeId();
 		// Always mask this controller's own runtime assets from resource timing
 		// and cleaned stack traces, even if an embedder overrides asset paths
 		// without duplicating them into `scramjetConfig.maskedfiles`.
@@ -1287,6 +1359,12 @@ function yieldGetInjectScripts(
 	cookieJar: CookieStore,
 	codecEncode: (input: string) => string,
 	codecDecode: (input: string) => string,
+	issueOriginToken?: (entry: {
+		originUrl: string;
+		initHeaders: RawHeaders;
+		referrer?: string;
+		cookies: string;
+	}) => string,
 ) {
 	const getInjectScripts: ScramjetInterface["getInjectScripts"] = (
 		meta,
@@ -1310,6 +1388,16 @@ function yieldGetInjectScripts(
 			typeof cookieJar.dumpForOrigin === "function"
 				? cookieJar.dumpForOrigin(meta.origin, true)
 				: cookieJar.dump();
+		const originToken =
+			typeof issueOriginToken === "function" &&
+			(meta.origin.protocol === "http:" || meta.origin.protocol === "https:")
+				? issueOriginToken({
+						originUrl: meta.origin.href,
+						initHeaders: htmlcontext.headers ?? [],
+						referrer: htmlcontext.referrer,
+						cookies: scopedCookies,
+					})
+				: undefined;
 		return [
 			script(config.scramjetPath),
 			script(prefix.href + config.virtualWasmPath),
@@ -1338,7 +1426,7 @@ function yieldGetInjectScripts(
 						codecDecode: ${codecDecode.toString()},
 						initHeaders: ${JSON.stringify(htmlcontext.headers ?? [])},
 						referrer: ${JSON.stringify(htmlcontext.referrer)},
-						nonce,
+						nonce,${originToken !== undefined ? `\n\t\t\t\t\t\toriginToken: ${JSON.stringify(originToken)},` : ""}
 					});
 				`),
 					),
@@ -1348,9 +1436,54 @@ function yieldGetInjectScripts(
 	return getInjectScripts;
 }
 
+const EmbedderWeakMap_get = WeakMap.prototype.get;
+const EmbedderWeakMap_set = WeakMap.prototype.set;
+
 export class Frame {
 	id: string;
 	prefix: string;
+	/**
+	 * Embedder-realm window/document -> ScramjetClient registry. Unreachable
+	 * from proxied page code because `Frame` lives only on the embedder's
+	 * `<iframe>` element behind the emulated top-level boundary.
+	 */
+	private readonly clientRegistry = new WeakMap<object, ScramjetClient>();
+	private readonly consumedHandoffs = new Set<string>();
+
+	getClient(key: object): ScramjetClient | undefined {
+		if (!key || (typeof key !== "object" && typeof key !== "function")) {
+			return undefined;
+		}
+		return EmbedderWeakMap_get.call(this.clientRegistry, key) as
+			| ScramjetClient
+			| undefined;
+	}
+
+	setClient(key: object, client: ScramjetClient): void {
+		if (!key || (typeof key !== "object" && typeof key !== "function")) {
+			return;
+		}
+		EmbedderWeakMap_set.call(this.clientRegistry, key, client);
+	}
+
+	/**
+	 * Authoritative single-use lookup for reused cross-origin popup handoffs.
+	 * Prevents page code from forging headers, referrer, or cookies on handoff.
+	 */
+	consumeDocumentHandoff(token: string | undefined): {
+		originUrl: string;
+		initHeaders: RawHeaders;
+		referrer?: string;
+		cookies: string;
+	} | null {
+		if (typeof token !== "string" || !token) return null;
+		if (this.consumedHandoffs.has(token)) return null;
+		const entry = this.controller.peekDocumentOriginHandoff(token);
+		if (!entry) return null;
+		if (this.consumedHandoffs.size >= 512) this.consumedHandoffs.clear();
+		this.consumedHandoffs.add(token);
+		return entry;
+	}
 	/**
 	 * The controller's config with this frame's flags applied. A frame with its
 	 * own flags takes a copy when it is created.
@@ -1377,6 +1510,7 @@ export class Frame {
 					this.controller.cookieJar,
 					this.controller.config.codec.encode,
 					this.controller.config.codec.decode,
+					(entry) => this.controller.issueDocumentOriginToken(entry),
 				),
 				getWorkerInjectScripts: (
 					meta,
