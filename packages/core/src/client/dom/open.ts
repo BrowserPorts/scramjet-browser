@@ -1,7 +1,8 @@
-import { GlobalScope, ScramjetClient } from "@client/index";
+import { getClient, GlobalScope, ScramjetClient } from "@client/index";
 import { openWindowSteps } from "@client/helpers";
 import { isCrossOriginTargetUrl, wrapWindowFor } from "@client/crossorigin";
 import { Arguments, Returns, Type } from "@client/webidl";
+import { SCRAMJETCLIENT } from "@/symbols";
 
 export default function (client: ScramjetClient, _self: Self) {
 	client.Intercept(
@@ -99,6 +100,21 @@ export default function (client: ScramjetClient, _self: Self) {
 		get(ctx) {
 			const op = ctx.get() as Window | null;
 			if (!op) return op;
+
+			// Hide an opener that lives outside scramjet's sandbox (such as the host
+			// embedder shell opening a proxied page without `noopener`).
+			let managed = false;
+			try {
+				managed = !!(
+					getClient(op) ??
+					client.box.globals.get(op as unknown as Self) ??
+					(op as any)[SCRAMJETCLIENT]
+				);
+			} catch {
+				// genuinely cross-origin opener in the browser: leave to wrapWindowFor
+				managed = true;
+			}
+			if (!managed) return null;
 
 			return wrapWindowFor(client, op);
 		},

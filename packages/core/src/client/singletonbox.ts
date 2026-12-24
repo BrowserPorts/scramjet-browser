@@ -41,6 +41,9 @@ export class SingletonBox {
 	 */
 	historyUrls: _WeakMap<ScramjetClient, _Map<string, string>> = new _WeakMap();
 	objectPrototypes: _Map<object, ScramjetClient> = new _Map();
+	nullPrototyped: _WeakSet<object> = new _WeakSet();
+	/** Functions/getters/setters belonging to scramjet's own hidden shims. */
+	shimValues: _WeakSet<object> = new _WeakSet();
 	locations: _Map<Location, ScramjetClient> = new _Map();
 	functions: _Map<typeof Function, ScramjetClient> = new _Map();
 	writeRewriters: _WeakMap<Document, IncrementalHtmlRewriter> = new _WeakMap(

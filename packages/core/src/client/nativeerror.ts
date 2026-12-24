@@ -72,8 +72,9 @@ export const SCRAMJET_SCRIPT_URL: string | null = (() => {
 	if (!stack) return null;
 
 	const lines = String_split(stack, "\n");
-	// line 0 is the `Error` header
-	for (let i = 1; i < lines.length; i++) {
+	// Start at line 0: V8 has an `Error` header line (which FRAME_URL won't match),
+	// while SpiderMonkey and JavaScriptCore start directly with frame lines.
+	for (let i = 0; i < lines.length; i++) {
 		const match = FRAME_URL.exec(String_trim(lines[i]));
 		if (match) return match[1];
 	}

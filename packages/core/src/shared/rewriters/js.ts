@@ -6,18 +6,19 @@ import { realmScriptFor } from "@rewriters/realm";
 import {
 	TextDecoder_decode,
 	Crypto_getRandomValues,
+	Function_hasInstance,
 	_Uint8Array,
 	Object_keys,
 	Performance_now,
+	String,
+	String_indexOf,
+	WebAssembly_RuntimeError,
 } from "../snapshot";
 import { incumbencyMode } from "@/shared/incumbency";
 import type { ScramjetClient } from "@client/index";
 import { registerRewrites } from "@client/shared/sourcemaps";
 import { Tap } from "@/Tap";
 import { QP } from "@/fetch/parse";
-
-// eslint-disable-next-line scramjet-core/no-globals
-Error.stackTraceLimit = 50;
 
 /** A private PST registration ID, generated independently for each rewrite. */
 const SCRIPT_ID_BYTES = 16;
@@ -47,23 +48,24 @@ function rewriteJsWasm(
 	inlineSourcemap: boolean,
 	handlerPrelude = "",
 ): RewriterResult {
-	const [rewriter, ret] = getRewriter(context, meta);
+	const [rewriter, release, discard] = getRewriter(context, meta);
 
-	const flagsobj = {};
-	for (const flag of Object_keys(context.config.flags)) {
-		flagsobj[flag] = flagEnabled(flag as any, context);
-	}
-	// the one flag that is not a boolean, and the rewriter wants the mode this
-	// engine can actually do rather than the one that was configured
-	flagsobj["incumbency"] = incumbencyMode(context);
-	flagsobj["inlineSourcemap"] = inlineSourcemap;
-	flagsobj["scriptId"] = genScriptId();
-	// the module's imports are the document's or worker's requests: its own
-	// origin, not that of a <base> it may have, nor of the module itself
-	flagsobj["initiatorOrigin"] = meta.initiatorOrigin ?? meta.origin.origin;
-	flagsobj["handlerPrelude"] = handlerPrelude;
-
+	let poisoned = false;
 	try {
+		const flagsobj = {};
+		for (const flag of Object_keys(context.config.flags)) {
+			flagsobj[flag] = flagEnabled(flag as any, context);
+		}
+		// the one flag that is not a boolean, and the rewriter wants the mode this
+		// engine can actually do rather than the one that was configured
+		flagsobj["incumbency"] = incumbencyMode(context);
+		flagsobj["inlineSourcemap"] = inlineSourcemap;
+		flagsobj["scriptId"] = genScriptId();
+		// the module's imports are the document's or worker's requests: its own
+		// origin, not that of a <base> it may have, nor of the module itself
+		flagsobj["initiatorOrigin"] = meta.initiatorOrigin ?? meta.origin.origin;
+		flagsobj["handlerPrelude"] = handlerPrelude;
+
 		let out: JsRewriterOutput;
 		const before = Performance_now();
 		const globals = {
@@ -107,8 +109,19 @@ function rewriteJsWasm(
 			map,
 			errors,
 		};
+	} catch (err) {
+		const msg = String((err as any)?.message ?? err);
+		if (
+			Function_hasInstance(WebAssembly_RuntimeError, err) ||
+			String_indexOf(msg, "Already rewriting") !== -1 ||
+			String_indexOf(msg, "unreachable") !== -1
+		) {
+			poisoned = true;
+			discard();
+		}
+		throw err;
 	} finally {
-		ret();
+		if (!poisoned) release();
 	}
 }
 

@@ -48,6 +48,7 @@ import {
 	Reflect_ownKeys,
 	Reflect_apply,
 	Reflect_construct,
+	Reflect_setPrototypeOf,
 	Object_getOwnPropertyDescriptor,
 	Object_defineProperty,
 	Object_defineProperties,
@@ -710,9 +711,6 @@ export class ScramjetClient {
 		setClient(global, this);
 		if (iswindow) {
 			setClient(global.document, this);
-			if (!this.realm) {
-				global.document[SCRAMJETCLIENT] = this;
-			}
 		}
 
 		this.indirectEval = createIndirectEval(this);
@@ -1532,6 +1530,14 @@ return { apply, construct };
 			construct: (_target, args, newTarget) =>
 				this.dispatchConstruct(slot, args, newTarget),
 			getOwnPropertyDescriptor: getOwnPropertyDescriptorHandler,
+			setPrototypeOf: (target, proto) => {
+				let cur: any = proto;
+				while (cur !== null && cur !== undefined) {
+					if (cur === callable || cur === target) return false;
+					cur = Object_getPrototypeOf(cur);
+				}
+				return Reflect_setPrototypeOf(target, proto);
+			},
 		});
 		slot.callable = callable;
 		// `Function.prototype.toString` on a proxy renders `function () {
@@ -1555,6 +1561,14 @@ return { apply, construct };
 				half === "get"
 					? this.dispatchGet(slot, thisArg, args)
 					: this.dispatchSet(slot, thisArg, args),
+			setPrototypeOf: (t, proto) => {
+				let cur: any = proto;
+				while (cur !== null && cur !== undefined) {
+					if (cur === proxy || cur === t) return false;
+					cur = Object_getPrototypeOf(cur);
+				}
+				return Reflect_setPrototypeOf(t, proto);
+			},
 		});
 		this.box.unproxy.set(proxy, target);
 

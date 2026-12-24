@@ -47,6 +47,15 @@ impl Display for LastSpans {
 	}
 }
 
+#[inline]
+fn utf16_len(s: &str) -> u32 {
+	if s.is_ascii() {
+		s.len() as u32
+	} else {
+		s.encode_utf16().count() as u32
+	}
+}
+
 pub struct TransformResult<'alloc> {
 	pub source: Vec<'alloc, u8>,
 	pub map: Vec<'alloc, u8>,
@@ -117,7 +126,7 @@ impl<'alloc, 'data, T: Transform<'data>> Transformer<'alloc, 'data, T> {
 		let alloc = self.get_alloc()?;
 
 		let mut cursor = 0;
-		let mut offset = 0i32;
+		let mut utf16_pos = 0u32;
 		let mut buffer = Vec::with_capacity_in(js.len() * 2, alloc);
 
 		#[cfg(feature = "debug")]
@@ -186,38 +195,44 @@ impl<'alloc, 'data, T: Transform<'data>> Transformer<'alloc, 'data, T> {
 			let span = change.span();
 			let Span { start, end, .. } = span;
 
-			let transform = change.into_low_level(data, offset);
+			let gap = tryget!("cursor -> start", cursor..start, span);
+			buffer.extend_from_slice(gap.as_bytes());
+			utf16_pos = utf16_pos.wrapping_add(utf16_len(gap));
+
+			let transform = change.into_low_level(data, utf16_pos);
 			#[cfg(feature = "debug")]
 			debug_vec.push((span, transform.to_string(&mut itoa, alloc)));
 
-			buffer.extend_from_slice(tryget!("cursor -> start", cursor..start, span).as_bytes());
-
+			let before_buf = buffer.len();
 			let len = transform.apply(&mut itoa, &mut buffer);
+			let out_utf16_len = match std::str::from_utf8(&buffer[before_buf..]) {
+				Ok(s) => utf16_len(s),
+				Err(_) => len,
+			};
 			if build_map {
-				// pos
-				map.extend_from_slice(&start.wrapping_add_signed(offset).to_le_bytes());
-				// size
-				map.extend_from_slice(&len.to_le_bytes());
+				// pos (UTF-16 code units in output)
+				map.extend_from_slice(&utf16_pos.to_le_bytes());
+				// size (UTF-16 code units in output)
+				map.extend_from_slice(&out_utf16_len.to_le_bytes());
 			}
+			utf16_pos = utf16_pos.wrapping_add(out_utf16_len);
 
 			match transform.ty {
 				TransformType::Insert => {
-					buffer.extend_from_slice(
-						tryget!("insert: start -> end", start..end, span).as_bytes(),
-					);
+					let kept = tryget!("insert: start -> end", start..end, span);
+					buffer.extend_from_slice(kept.as_bytes());
+					utf16_pos = utf16_pos.wrapping_add(utf16_len(kept));
 
 					if build_map {
 						// INSERT op
 						map.push(0);
 					}
-
-					offset = offset.wrapping_add_unsigned(len);
 				}
 				TransformType::Replace => {
 					if build_map {
 						// REPLACE op
 						map.push(1);
-						// len
+						// len (UTF-8 byte length; sourcemaps.ts slices bytes with TextDecoder)
 						map.extend_from_slice(&(end - start).to_le_bytes());
 						// oldstr
 						map.extend_from_slice(
@@ -225,10 +240,7 @@ impl<'alloc, 'data, T: Transform<'data>> Transformer<'alloc, 'data, T> {
 						);
 					}
 
-					let len =
-						i32::try_from(len).map_err(|_| TransformError::AddedTooLarge(cursor))?;
-					let diff = len.wrapping_sub_unsigned(end - start);
-					offset = offset.wrapping_add(diff);
+					let _ = i32::try_from(len).map_err(|_| TransformError::AddedTooLarge(cursor))?;
 				}
 			}
 

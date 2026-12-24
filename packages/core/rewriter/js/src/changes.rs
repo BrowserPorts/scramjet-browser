@@ -1,5 +1,3 @@
-use std::cmp::Ordering;
-
 use oxc::{
 	allocator::Allocator,
 	ast::ast::AssignmentOperator,
@@ -195,7 +193,7 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 	fn into_low_level(
 		self,
 		(cfg, flags): &Self::ToLowLevelData,
-		offset: i32,
+		utf16_pos: u32,
 	) -> TransformLL<'data> {
 		use JsChangeType as Ty;
 		use TransformLL as LL;
@@ -249,8 +247,7 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 						&cfg.trysetfn, &cfg.templocid, &cfg.templocid
 					));
 				}
-				let steps: &'static str = Box::leak(steps.into_boxed_str());
-				LL::insert(transforms!["((t)=>(", &steps, "t))("])
+				LL::insert(transforms!["((t)=>(", steps, "t))("])
 			}
 			Ty::CleanFunction {
 				restids,
@@ -271,8 +268,7 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 							&cfg.trysetfn, &cfg.templocid, &cfg.templocid
 						));
 					}
-					let steps: &'static str = Box::leak(steps.into_boxed_str());
-					LL::insert(transforms!["(", &steps])
+					LL::insert(transforms!["(", steps])
 				} else {
 					if declare_local_location {
 						steps.push_str("var location;");
@@ -286,11 +282,10 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 							&cfg.trysetfn, &cfg.templocid, &cfg.templocid
 						));
 					}
-					let steps: &'static str = Box::leak(steps.into_boxed_str());
 					if wrap {
-						LL::insert(transforms!["{", &steps])
+						LL::insert(transforms!["{", steps])
 					} else {
-						LL::insert(transforms![";", &steps])
+						LL::insert(transforms![";", steps])
 					}
 				}
 			}
@@ -309,11 +304,10 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 						&cfg.trysetfn, &cfg.templocid, &cfg.templocid
 					));
 				}
-				let steps: &'static str = Box::leak(steps.into_boxed_str());
 				if declare_local_location {
-					LL::insert(transforms![",", &cfg.tempunusedid, "=(", &steps, "0),location"])
+					LL::insert(transforms![",{}=(", steps, "0),location"])
 				} else {
-					LL::insert(transforms![",", &cfg.tempunusedid, "=(", &steps, "0)"])
+					LL::insert(transforms![",{}=(", steps, "0)"])
 				}
 			}
 			Ty::ScramErrFn { ident } => LL::insert(transforms!["$scramerr(", ident, ");"]),
@@ -323,7 +317,7 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 			}
 			Ty::SourceTag => LL::insert(transforms![
 				"/*scramtag ",
-				self.span.start.wrapping_add_signed(offset),
+				utf16_pos,
 				" ",
 				&flags.sourcetag,
 				"*/"
@@ -405,18 +399,47 @@ impl<'alloc: 'data, 'data> Transform<'data> for JsChange<'alloc, 'data> {
 					receiver.as_str(), ",", c, ","
 				])
 			}
-			Ty::AssignmentLeft { name, op } => LL::replace(transforms![
-				"((t)=>",
-				&cfg.trysetfn,
-				"(",
-				name,
-				",\"",
-				op,
-				"\",t)||(",
-				name,
-				op,
-				"t))("
-			]),
+			Ty::AssignmentLeft { name, op } => match op {
+				AssignmentOperator::Assign => LL::replace(transforms![
+					"((t)=>",
+					&cfg.trysetfn,
+					"(",
+					name,
+					",\"=\",t)?t:(",
+					name,
+					"=t))("
+				]),
+				AssignmentOperator::LogicalAnd => LL::replace(transforms![
+					"(",
+					name,
+					"&&((t)=>",
+					&cfg.trysetfn,
+					"(",
+					name,
+					",\"=\",t)?t:(",
+					name,
+					"=t))("
+				]),
+				_ => {
+					let op_str = op.as_str();
+					let bin_op = &op_str[..op_str.len() - 1];
+					LL::replace(transforms![
+						"((t)=>",
+						&cfg.trysetfn,
+						"(",
+						name,
+						",\"=\",t)?t:(",
+						name,
+						"=t))(",
+						&cfg.wrapfn,
+						"(",
+						name,
+						")",
+						bin_op,
+						"("
+					])
+				}
+			},
 			Ty::OpeningParen => LL::insert(transforms!["("]),
 			Ty::ClosingParen { semi, replace } => {
 				let vec = if semi {
@@ -457,37 +480,28 @@ impl PartialOrd for JsChange<'_, '_> {
 	}
 }
 
+impl JsChange<'_, '_> {
+	fn order_rank(&self) -> u8 {
+		use JsChangeType as Ty;
+		match &self.ty {
+			// a statement separator belongs to the boundary itself, ahead of
+			// anything the statement after it opens with
+			Ty::Semicolon => 0,
+			Ty::CleanFunction { .. } => 1,
+			Ty::ScramErrFn { .. } => 2,
+			Ty::WrapFnRight { .. } | Ty::WrapNullProtoRight => 3,
+			// an insert at this position has to land before a replace that
+			// consumes text starting here, or the cursor moves past it and
+			// the insert can no longer be applied
+			_ if self.span.is_empty() => 4,
+			_ => 5,
+		}
+	}
+}
+
 impl Ord for JsChange<'_, '_> {
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-		use JsChangeType as Ty;
-
-		match self.span.start.cmp(&other.span.start) {
-			Ordering::Equal => match (&self.ty, &other.ty) {
-				// a statement separator belongs to the boundary itself, ahead of
-				// anything the statement after it opens with
-				(Ty::Semicolon, Ty::Semicolon) => Ordering::Equal,
-				(Ty::Semicolon, _) => Ordering::Less,
-				(_, Ty::Semicolon) => Ordering::Greater,
-				(Ty::CleanFunction { .. }, _) => Ordering::Less,
-				(_, Ty::CleanFunction { .. }) => Ordering::Greater,
-				(Ty::ScramErrFn { .. }, _) => Ordering::Less,
-				(_, Ty::ScramErrFn { .. }) => Ordering::Greater,
-				(Ty::WrapFnRight { .. } | Ty::WrapNullProtoRight, _) => Ordering::Less,
-				(_, Ty::WrapFnRight { .. } | Ty::WrapNullProtoRight) => Ordering::Greater,
-				// an insert at this position has to land before a replace that
-				// consumes text starting here, or the cursor moves past it and
-				// the insert can no longer be applied. Two rewrites meeting at
-				// one offset is the normal case once calls nest: the inner
-				// call's closing paren sits exactly where the outer call's
-				// member access begins
-				_ => match (self.span.is_empty(), other.span.is_empty()) {
-					(true, false) => Ordering::Less,
-					(false, true) => Ordering::Greater,
-					_ => Ordering::Equal,
-				},
-			},
-			x => x,
-		}
+		(self.span.start, self.order_rank()).cmp(&(other.span.start, other.order_rank()))
 	}
 }
 

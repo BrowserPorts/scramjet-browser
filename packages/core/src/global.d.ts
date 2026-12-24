@@ -10,13 +10,6 @@ declare global {
 		 */
 		[import("./symbols").SCRAMJETCLIENT]: import("./client").ScramjetClient;
 	}
-
-	interface Document {
-		/**
-		 * Should be the same as window.
-		 */
-		[import("./symbols").SCRAMJETCLIENT]: import("./client").ScramjetClient;
-	}
 }
 
 interface WebSocketCloseInfo {

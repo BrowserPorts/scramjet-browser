@@ -4,6 +4,8 @@
 export const Function_prototype_call = globalThis.Function.prototype.call;
 export const Function_prototype_apply = globalThis.Function.prototype.apply;
 export const Function_prototype_bind = globalThis.Function.prototype.bind;
+export const Function_prototype_toString =
+	globalThis.Function.prototype.toString;
 export const Function_call = Function_prototype_call.bind(
 	Function_prototype_call,
 );
@@ -13,6 +15,9 @@ export const Function_apply = Function_prototype_call.bind(
 export const Function_bind = Function_prototype_call.bind(
 	Function_prototype_bind,
 );
+export const Function_toString = Function_prototype_call.bind(
+	Function_prototype_toString,
+) as (fn: (...args: any[]) => any) => string;
 
 export const String = globalThis.String;
 export const String_fromCodePoint = globalThis.String.fromCodePoint;
@@ -130,6 +135,7 @@ export const Object_getPrototypeOf = globalThis.Object.getPrototypeOf;
 export const Object_create = globalThis.Object.create;
 export const Object_assign = globalThis.Object.assign;
 export const Object_freeze = globalThis.Object.freeze;
+export const Object_isExtensible = globalThis.Object.isExtensible;
 
 export const Reflect_get = globalThis.Reflect.get;
 export const Reflect_set = globalThis.Reflect.set;
@@ -141,6 +147,7 @@ export const Reflect_defineProperty = globalThis.Reflect.defineProperty;
 export const Reflect_deleteProperty = globalThis.Reflect.deleteProperty;
 export const Reflect_getOwnPropertyDescriptor =
 	globalThis.Reflect.getOwnPropertyDescriptor;
+export const Reflect_setPrototypeOf = globalThis.Reflect.setPrototypeOf;
 
 // %AsyncFunction.prototype%, the only runtime signal distinguishing a member
 // declared `async` from one that merely happens to return a promise. Requires
@@ -162,6 +169,7 @@ export const Navigator_userAgentData = (
 	}
 )?.userAgentData;
 export const WebAssembly_Module = globalThis.WebAssembly.Module;
+export const WebAssembly_RuntimeError = globalThis.WebAssembly.RuntimeError;
 // taken before page code runs: `self` is [Replaceable] on a window, so a page
 // can shadow it. the Location itself is [LegacyUnforgeable]. undefined outside
 // a browser (the rewriter's node tests)

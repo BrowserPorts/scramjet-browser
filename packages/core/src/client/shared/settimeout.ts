@@ -1,6 +1,8 @@
 import { rewriteJs } from "@rewriters/js";
 import { GlobalScope, ScramjetClient } from "@client/index";
-import { String, TextDecoder_decode, Reflect_apply } from "@/shared/snapshot";
+import { assertEvalAllowed } from "@client/csp";
+import { trustedString } from "@client/trustedtypes";
+import { TextDecoder_decode, Reflect_apply } from "@/shared/snapshot";
 import { Arguments, Returns } from "@client/webidl";
 
 // The page's functions and string timers belong to its realm, and compiling text in this one
@@ -25,11 +27,23 @@ export default function (client: ScramjetClient, _self: Self) {
 		return call;
 	};
 
-	const rewriteHandler = (handler: TimerHandler): TimerHandler => {
+	const rewriteHandler = (
+		handler: TimerHandler,
+		sink: "Window setTimeout" | "Window setInterval",
+	): TimerHandler | null => {
 		if (typeof handler === "function") return handler;
 
+		const source = trustedString(client, handler, "TrustedScript", sink);
+		try {
+			assertEvalAllowed(client);
+		} catch {
+			// Per HTML timer init steps, a CSP-blocked string timer returns 0
+			// without throwing to the caller.
+			return null;
+		}
+
 		const rewritten = rewriteJs(
-			String(handler),
+			source,
 			"(setTimeout string eval)",
 			client.context,
 			client.meta,
@@ -56,15 +70,14 @@ export default function (client: ScramjetClient, _self: Self) {
 				timeout?: number,
 				...args: any[]
 			): number {
-				// through the receiver, not a captured `self`. A `this` that is not
-				// a global inherits the native's brand check, where a fixed
-				// receiver silently made `setTimeout.call({}, fn, 0)` work; and a
-				// bare call passes undefined, which WebIDL sends to the global for
-				// a member of a [Global] interface, so that still resolves
+				const nativeSetTimeout = new client.native.window(this).setTimeout;
+				const prepared = rewriteHandler(handler, "Window setTimeout");
+				if (prepared === null) return 0;
+
 				return Reflect_apply(
-					new client.native.window(this).setTimeout,
+					nativeSetTimeout,
 					null,
-					timerArguments(rewriteHandler(handler), timeout, args),
+					timerArguments(prepared, timeout, args),
 				);
 			}
 
@@ -79,10 +92,14 @@ export default function (client: ScramjetClient, _self: Self) {
 				timeout?: number,
 				...args: any[]
 			): number {
+				const nativeSetInterval = new client.native.window(this).setInterval;
+				const prepared = rewriteHandler(handler, "Window setInterval");
+				if (prepared === null) return 0;
+
 				return Reflect_apply(
-					new client.native.window(this).setInterval,
+					nativeSetInterval,
 					null,
-					timerArguments(rewriteHandler(handler), timeout, args),
+					timerArguments(prepared, timeout, args),
 				);
 			}
 		},

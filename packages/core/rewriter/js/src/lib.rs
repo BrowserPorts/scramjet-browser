@@ -320,6 +320,8 @@ impl Rewriter {
 
 			with_depth: 0,
 			split_members: std::vec::Vec::new(),
+			raw_super_members: std::vec::Vec::new(),
+			computed_super_callees: std::vec::Vec::new(),
 		};
 		visitor.visit_program(&parsed.program);
 		if let Some(error) = visitor.error {

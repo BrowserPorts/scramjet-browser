@@ -213,6 +213,9 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 				if (that !== fakeLocation) {
 					return Reflect_apply(target, that, args);
 				}
+				if (args.length === 0) {
+					return Reflect_apply(target, self.location, args);
+				}
 				args[0] = client.rewriteUrl(args[0], { navigateType: "location" });
 				Reflect_apply(target, self.location, args);
 				Tap.dispatch(
@@ -236,6 +239,9 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 			proxy = wrapFn(nativeFn, (target, that, args) => {
 				if (that !== fakeLocation) {
 					return Reflect_apply(target, that, args);
+				}
+				if (args.length === 0) {
+					return Reflect_apply(target, self.location, args);
 				}
 				args[0] = client.rewriteUrl(args[0], { navigateType: "location" });
 				Reflect_apply(target, self.location, args);
@@ -307,7 +313,9 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 			}
 		}
 	} else {
-		// WorkerLocation defines URL accessors on its prototype rather than as own properties
+		// WorkerLocation defines URL accessors on WorkerLocation.prototype rather
+		// than as own instance properties; intercept the prototype accessors so
+		// `Object.getOwnPropertyNames(location)` stays `[]` and prototype getters work.
 		const urlprops = [
 			"protocol",
 			"hash",
@@ -321,12 +329,42 @@ export function createLocationProxy(client: ScramjetClient, self: GlobalThis) {
 		];
 		for (const prop of drain(urlprops)) {
 			const native = Object_getOwnPropertyDescriptor(Location.prototype, prop);
-			if (native) defineUrlProp(prop, native);
+			if (!native?.get || !native.configurable) continue;
+			const get = wrapFn(native.get, (target, that, args) => {
+				if (that === fakeLocation) {
+					return client.url[prop as keyof URL];
+				}
+				return Reflect_apply(target, that, args);
+			});
+			Object_defineProperty(Location.prototype, prop, {
+				get,
+				set: native.set,
+				enumerable: native.enumerable ?? true,
+				configurable: true,
+			});
 		}
-		const toStringDesc =
-			Object_getOwnPropertyDescriptor(self.location, "toString") ??
-			Object_getOwnPropertyDescriptor(Location.prototype, "toString");
-		if (toStringDesc) defineMethod("toString", toStringDesc);
+		const toStringDesc = Object_getOwnPropertyDescriptor(
+			Location.prototype,
+			"toString",
+		);
+		if (
+			toStringDesc &&
+			typeof toStringDesc.value === "function" &&
+			toStringDesc.configurable
+		) {
+			const toStringProxy = wrapFn(toStringDesc.value, (target, that, args) => {
+				if (that === fakeLocation) {
+					return client.url.href;
+				}
+				return Reflect_apply(target, that, args);
+			});
+			Object_defineProperty(Location.prototype, "toString", {
+				value: toStringProxy,
+				writable: toStringDesc.writable ?? true,
+				enumerable: toStringDesc.enumerable ?? true,
+				configurable: true,
+			});
+		}
 	}
 
 	return fakeLocation;

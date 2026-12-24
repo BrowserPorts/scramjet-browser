@@ -72,6 +72,10 @@ export function createWrapFn(client: ScramjetClient, self: GlobalThis) {
 
 	return function (identifier: any) {
 		if (identifier === self.location) return client.locationProxy;
+		if (identifier !== null && typeof identifier === "object") {
+			const locClient = client.box.locations.get(identifier);
+			if (locClient) return locClient.locationProxy;
+		}
 		if (identifier === self.eval) {
 			return client.indirectEval;
 		}
@@ -131,88 +135,159 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		enumerable: false,
 	});
 
-	let adoptNullPrototypeFn: ((target: unknown) => void) | null = null;
-	Object_defineProperty(self, client.config.globals.wrapfn, {
-		value: function (identifier: any, adopt?: number) {
-			if (adopt === 1) {
-				if (
-					typeof identifier === "object" &&
-					identifier !== null &&
-					Object_getPrototypeOf(identifier) === null
-				) {
-					adoptNullPrototypeFn?.(identifier);
-				}
+	// temporary slot for destructuring/for-of assignments to `location`
+	Object_defineProperty(self, client.config.globals.templocid, {
+		value: undefined,
+		writable: true,
+		configurable: false,
+		enumerable: false,
+	});
 
-				return identifier;
+	let adoptNullPrototypeFn: ((target: unknown) => void) | null = null;
+	const wrapHelperFn = function (identifier: any, adopt?: number) {
+		if (adopt === 1) {
+			if (
+				typeof identifier === "object" &&
+				identifier !== null &&
+				Object_getPrototypeOf(identifier) === null
+			) {
+				adoptNullPrototypeFn?.(identifier);
 			}
 
-			return client.wrapfn(identifier);
-		},
-		writable: false,
-		configurable: false,
-		enumerable: false,
-	});
-	Object_defineProperty(self, client.config.globals.wrappropertyfn, {
-		value: function (str) {
-			if (
-				str === "location" ||
-				str === "parent" ||
-				str === "top" ||
-				str === "eval"
-			)
-				return client.config.globals.wrappropertybase + str;
+			return identifier;
+		}
 
-			return str;
-		},
+		return client.wrapfn(identifier);
+	};
+	client.box.shimValues.add(wrapHelperFn);
+	Object_defineProperty(self, client.config.globals.wrapfn, {
+		value: wrapHelperFn,
 		writable: false,
 		configurable: false,
 		enumerable: false,
 	});
+	const wrapPropertyFn = function (str: any) {
+		if (
+			str === "location" ||
+			str === "parent" ||
+			str === "top" ||
+			str === "eval"
+		)
+			return client.config.globals.wrappropertybase + str;
+
+		return str;
+	};
+	client.box.shimValues.add(wrapPropertyFn);
+	Object_defineProperty(self, client.config.globals.wrappropertyfn, {
+		value: wrapPropertyFn,
+		writable: false,
+		configurable: false,
+		enumerable: false,
+	});
+	const cleanRestFn = function (obj: any) {
+		if (
+			(typeof obj !== "object" && typeof obj !== "function") ||
+			obj === null
+		) {
+			return;
+		}
+		const unsafe = ["location", "parent", "top", "eval"];
+		for (let i = 0; i < unsafe.length; i++) {
+			const name = unsafe[i];
+			const desc = Object_getOwnPropertyDescriptor(obj, name);
+			if (!desc || !("value" in desc)) continue;
+			const val = desc.value;
+			let replacement = client.wrapfn(val);
+			if (
+				replacement === val &&
+				typeof val === "object" &&
+				val !== null &&
+				client.box.globals.has(val as Self)
+			) {
+				replacement = wrapWindowFor(client, val);
+			}
+			if (replacement !== val && desc.writable) {
+				obj[name] = replacement;
+			} else if (replacement !== val && desc.configurable) {
+				Object_defineProperty(obj, name, { ...desc, value: replacement });
+			}
+		}
+	};
+	client.box.shimValues.add(cleanRestFn);
 	Object_defineProperty(self, client.config.globals.cleanrestfn, {
-		value: function (_obj) {
-			// TODO
-		},
+		value: cleanRestFn,
 		writable: false,
 		configurable: false,
 		enumerable: false,
 	});
+
+	const locationPropGet = function (this: any) {
+		if (this === self || this === self.document) {
+			return client.locationProxy;
+		}
+
+		try {
+			const val = this.location;
+			if (val !== null && typeof val === "object") {
+				const locClient = client.box.locations.get(val);
+				if (locClient) return locClient.locationProxy;
+			}
+			return val;
+		} catch (error) {
+			if (sameLocationAccessor(this, "get", error)) return client.locationProxy;
+			throw error;
+		}
+	};
+	const locationPropSet = function (this: any, value: any) {
+		if (this === self || this === self.document) {
+			client.url = value;
+
+			return;
+		}
+		try {
+			this.location = value;
+		} catch (error) {
+			if (sameLocationAccessor(this, "set", error)) {
+				client.url = value;
+
+				return;
+			}
+			throw error;
+		}
+	};
+	const parentPropGet = function (this: any) {
+		return client.wrapfn(this.parent);
+	};
+	const parentPropSet = function (this: any, value: any) {
+		this.parent = value;
+	};
+	const topPropGet = function (this: any) {
+		return client.wrapfn(this.top);
+	};
+	const topPropSet = function (this: any, value: any) {
+		this.top = value;
+	};
+	const evalPropGet = function (this: any) {
+		return client.wrapfn(this.eval);
+	};
+	const evalPropSet = function (this: any, value: any) {
+		this.eval = value;
+	};
+	client.box.shimValues.add(locationPropGet);
+	client.box.shimValues.add(locationPropSet);
+	client.box.shimValues.add(parentPropGet);
+	client.box.shimValues.add(parentPropSet);
+	client.box.shimValues.add(topPropGet);
+	client.box.shimValues.add(topPropSet);
+	client.box.shimValues.add(evalPropGet);
+	client.box.shimValues.add(evalPropSet);
 
 	Object_defineProperty(
 		self.Object.prototype,
 		client.config.globals.wrappropertybase + "location",
 		{
-			get: function () {
-				// if (this.location.constructor.toString().includes("Location")) {
-
-				if (this === self || this === self.document) {
-					return client.locationProxy;
-				}
-
-				try {
-					return this.location;
-				} catch (error) {
-					if (sameLocationAccessor(this, "get", error))
-						return client.locationProxy;
-					throw error;
-				}
-			},
-			set(value: any) {
-				if (this === self || this === self.document) {
-					client.url = value;
-
-					return;
-				}
-				try {
-					this.location = value;
-				} catch (error) {
-					if (sameLocationAccessor(this, "set", error)) {
-						client.url = value;
-
-						return;
-					}
-					throw error;
-				}
-			},
+			get: locationPropGet,
+			set: locationPropSet,
 			configurable: false,
 			enumerable: false,
 		},
@@ -221,13 +296,8 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		self.Object.prototype,
 		client.config.globals.wrappropertybase + "parent",
 		{
-			get: function () {
-				return client.wrapfn(this.parent);
-			},
-			set(value: any) {
-				// i guess??
-				this.parent = value;
-			},
+			get: parentPropGet,
+			set: parentPropSet,
 			configurable: false,
 			enumerable: false,
 		},
@@ -236,12 +306,8 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		self.Object.prototype,
 		client.config.globals.wrappropertybase + "top",
 		{
-			get: function () {
-				return client.wrapfn(this.top);
-			},
-			set(value: any) {
-				this.top = value;
-			},
+			get: topPropGet,
+			set: topPropSet,
 			configurable: false,
 			enumerable: false,
 		},
@@ -250,32 +316,31 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		self.Object.prototype,
 		client.config.globals.wrappropertybase + "eval",
 		{
-			get: function () {
-				return client.wrapfn(this.eval);
-			},
-			set(value: any) {
-				this.eval = value;
-			},
+			get: evalPropGet,
+			set: evalPropSet,
 			configurable: false,
 			enumerable: false,
 		},
 	);
 
-	// location = "..." can't be rewritten as wrapfn(location) = ..., so instead it will actually be rewritten as
-	// ((t)=>$scramjet$tryset(location,"+=",t)||location+=t)(...);
+	// location = "..." can't be rewritten as wrapfn(location) = ..., so instead it is rewritten as
+	// ((t)=>$scramjet$tryset(location,"=",t)?t:(location=t))(...)
 	// it has to be a discrete function because there's always the possibility that "location" is a local variable
-	// we have to use an IIFE to avoid duplicating side-effects in the getter
-	Object_defineProperty(self, client.config.globals.trysetfn, {
-		value: function (lhs: any, op: string, rhs: any) {
-			if (client.box.locations.has(lhs)) {
-				lhs.href = rhs;
-				return true;
-			}
+	const trysetFn = function (lhs: any, _op: string, rhs: any) {
+		const targetClient = client.box.locations.get(lhs);
+		if (targetClient) {
+			targetClient.locationProxy.href = rhs;
+			return true;
+		}
 
-			return false;
-		},
+		return false;
+	};
+	client.box.shimValues.add(trysetFn);
+	Object_defineProperty(self, client.config.globals.trysetfn, {
+		value: trysetFn,
 		writable: false,
 		configurable: false,
+		enumerable: false,
 	});
 
 	// Hide the shim's own globals from key enumeration.
@@ -313,17 +378,50 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 				? Array_includes(keyedNames, k) ||
 					String_startsWith(k, globals.wrappropertybase)
 				: String_startsWith(k, "$scramjet")));
-	// they are only ever defined on the global, on Object.prototype and on
-	// the null-prototype objects below, and every other object's keys are the
-	// page's own, whatever they are called
+	// they are only ever defined on managed globals, on managed Object.prototypes,
+	// and on adopted null-prototype objects. Checking the shared SingletonBox maps
+	// covers cross-realm reflection (`iframe.contentWindow.Object.getOwnPropertyNames(window)`).
 	const objectPrototype = self.Object.prototype;
-	const nullPrototyped = new _WeakSet<object>();
+	const nullPrototyped = client.box.nullPrototyped;
 	const carriesShimKeys = (target: unknown) =>
 		target === self ||
 		target === objectPrototype ||
-		(typeof target === "object" &&
+		((typeof target === "object" || typeof target === "function") &&
 			target !== null &&
-			nullPrototyped.has(target));
+			(client.box.globals.has(target as Self) ||
+				client.box.objectPrototypes.has(target) ||
+				nullPrototyped.has(target)));
+
+	const isOwnShimDescriptor = (
+		target: unknown,
+		key: string | symbol,
+	): boolean => {
+		if (!isShimKey(key)) return false;
+		if (carriesShimKeys(target)) return true;
+		if (
+			(typeof target !== "object" && typeof target !== "function") ||
+			target === null
+		) {
+			return false;
+		}
+		try {
+			const desc = Object_getOwnPropertyDescriptor(target, key);
+			if (!desc) return false;
+			if (key === SCRAMJETCLIENT) {
+				return client.box.clients.includes(desc.value);
+			}
+			return (
+				(typeof desc.get === "function" &&
+					client.box.shimValues.has(desc.get)) ||
+				(typeof desc.set === "function" &&
+					client.box.shimValues.has(desc.set)) ||
+				(typeof desc.value === "function" &&
+					client.box.shimValues.has(desc.value))
+			);
+		} catch {
+			return false;
+		}
+	};
 
 	// The rewriter turns `o.parent` into `o.<base>parent`, which finds the
 	// accessor above on Object.prototype and so reads and writes `o.parent`.
@@ -405,6 +503,22 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 				) {
 					adoptNullPrototype(groups);
 				}
+				const indicesDesc = Object_getOwnPropertyDescriptor(result, "indices");
+				const indices = indicesDesc?.value;
+				if (typeof indices === "object" && indices !== null) {
+					const idxGroupsDesc = Object_getOwnPropertyDescriptor(
+						indices,
+						"groups",
+					);
+					const idxGroups = idxGroupsDesc?.value;
+					if (
+						typeof idxGroups === "object" &&
+						idxGroups !== null &&
+						Object_getPrototypeOf(idxGroups) === null
+					) {
+						adoptNullPrototype(idxGroups);
+					}
+				}
 			}
 
 			return ctx.return(result);
@@ -428,13 +542,18 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	}
 	const filtered = {
 		apply(ctx) {
-			if (!carriesShimKeys(ctx.args[0])) return;
+			const target = ctx.args[0];
+			const knownCarrier = carriesShimKeys(target);
 			// the browser's own array, compacted in place: it stays of the
 			// page's realm, and nothing of the page's runs to make another
 			const keys = ctx.call() as (string | symbol)[];
 			let kept = 0;
 			for (let i = 0; i < keys.length; i++) {
-				if (!isShimKey(keys[i])) keys[kept++] = keys[i];
+				const k = keys[i];
+				const hide = knownCarrier
+					? isShimKey(k)
+					: isOwnShimDescriptor(target, k);
+				if (!hide) keys[kept++] = k;
 			}
 			keys.length = kept;
 
@@ -448,10 +567,14 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 
 	client.Proxy("Object.getOwnPropertyDescriptors", {
 		apply(ctx) {
-			if (!carriesShimKeys(ctx.args[0])) return;
+			const target = ctx.args[0];
+			const knownCarrier = carriesShimKeys(target);
 			const descs = ctx.call() as Record<string | symbol, unknown>;
 			for (const k of drain(Reflect_ownKeys(descs))) {
-				if (isShimKey(k)) delete descs[k];
+				const hide = knownCarrier
+					? isShimKey(k)
+					: isOwnShimDescriptor(target, k);
+				if (hide) delete descs[k];
 			}
 
 			return ctx.return(descs);
@@ -497,11 +620,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		args: unknown[],
 	) => {
 		const obj = args[0];
-		if (
-			obj === self ||
-			obj === objectPrototype ||
-			(typeof obj === "object" && obj !== null && nullPrototyped.has(obj))
-		) {
+		if (carriesShimKeys(obj)) {
 			const raw = args[1];
 			const key = toPropertyKey(raw);
 			if (isShimKey(key)) return undefined;
@@ -523,11 +642,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 	);
 	installFastShimGuard(self.Object, "hasOwn", (target, thisArg, args) => {
 		const obj = args[0];
-		if (
-			obj === self ||
-			obj === objectPrototype ||
-			(typeof obj === "object" && obj !== null && nullPrototyped.has(obj))
-		) {
+		if (carriesShimKeys(obj)) {
 			const raw = args[1];
 			const key = toPropertyKey(raw);
 			if (isShimKey(key)) return false;
@@ -540,13 +655,7 @@ export default function (client: ScramjetClient, self: GlobalThis) {
 		objectPrototype,
 		"hasOwnProperty",
 		(target, thisArg, args) => {
-			if (
-				thisArg === self ||
-				thisArg === objectPrototype ||
-				(typeof thisArg === "object" &&
-					thisArg !== null &&
-					nullPrototyped.has(thisArg))
-			) {
+			if (carriesShimKeys(thisArg)) {
 				const raw = args[0];
 				const key = toPropertyKey(raw);
 				if (isShimKey(key)) return false;

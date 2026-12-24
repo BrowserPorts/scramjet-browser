@@ -1,11 +1,18 @@
 import { rewriteJs } from "@rewriters/js";
 import { ScramjetClient, ProxyCtx, Proxy } from "@client/index";
 import { assertEvalAllowed } from "@client/csp";
-import { String } from "@/shared/snapshot";
+import { trustedString } from "@client/trustedtypes";
+import {
+	Function_toString,
+	Object_getPrototypeOf,
+	Object_setPrototypeOf,
+	TextDecoder_decode,
+} from "@/shared/snapshot";
 
 function rewriteFunction<T extends string, U extends "construct" | "apply">(
 	ctx: ProxyCtx<T, U>,
 	client: ScramjetClient,
+	NativeFunction: FunctionConstructor,
 ) {
 	// CreateDynamicFunction converts arguments before the host CSP check, but
 	// parses them afterwards. Letting the native constructor parse first would
@@ -16,15 +23,21 @@ function rewriteFunction<T extends string, U extends "construct" | "apply">(
 			const global = new client.native.window(client.global);
 			throw new global.TypeError("Cannot convert a Symbol value to a string");
 		}
-		ctx.args[i] = String(ctx.args[i]);
+		ctx.args[i] = trustedString(
+			client,
+			ctx.args[i],
+			"TrustedScript",
+			"Function",
+		);
 	}
 	assertEvalAllowed(client);
-	const stringifiedFunction = ctx.call().toString();
+	const nativeFn = ctx.call();
+	const stringifiedFunction = Function_toString(nativeFn);
 
-	// TODO: also check if the function comes from a weird realm. if so we need to completely block it or do something else weird
-	// not much point rewriting the javascript if it's executing in the top level
-
-	const content = rewriteJs(
+	// Always compile the outer wrapper through the base Function constructor:
+	// compiling through AsyncFunction / GeneratorFunction / AsyncGeneratorFunction
+	// and invoking `()` would return a Promise / Generator instead of the function.
+	const rewritten = rewriteJs(
 		`return ${stringifiedFunction}`,
 		"(function proxy)",
 		client.context,
@@ -32,7 +45,17 @@ function rewriteFunction<T extends string, U extends "construct" | "apply">(
 		false,
 		client,
 	);
-	ctx.return(ctx.fn(content)());
+	const content =
+		typeof rewritten === "string" ? rewritten : TextDecoder_decode(rewritten);
+	const result = NativeFunction(content)();
+
+	// Preserve subclass prototypes (`class MyFn extends Function {}`) from nativeFn.
+	const nativeProto = Object_getPrototypeOf(nativeFn);
+	if (nativeProto !== Object_getPrototypeOf(result)) {
+		Object_setPrototypeOf(result, nativeProto);
+	}
+
+	ctx.return(result);
 }
 
 // The page's functions and string timers belong to its realm, and compiling text in this one
@@ -41,18 +64,20 @@ export const enabled = (client: ScramjetClient) =>
 	!client.flagEnabled("realmExecution");
 
 export default function (client: ScramjetClient, _self: Self) {
+	const nWindow = new client.native.window(client.global);
+	const NativeFunction = nWindow.Function;
+
 	const handler: Proxy = {
 		apply(ctx: ProxyCtx) {
-			rewriteFunction(ctx, client);
+			rewriteFunction(ctx, client, NativeFunction);
 		},
 		construct(ctx) {
-			rewriteFunction(ctx, client);
+			rewriteFunction(ctx, client, NativeFunction);
 		},
 	};
 
 	client.Proxy("Function", handler);
 
-	const nWindow = new client.native.window(client.global);
 	const RawFunction = nWindow.eval("(function () {})").constructor;
 	const RawAsyncFunction = nWindow.eval("(async function () {})").constructor;
 	const RawGeneratorFunction = nWindow.eval("(function* () {})").constructor;

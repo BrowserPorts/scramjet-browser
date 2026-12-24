@@ -92,11 +92,17 @@ pub(crate) enum RewriteType<'alloc: 'data, 'data> {
 	Eval {
 		inner: Span,
 	},
-	/// `((t)=>$scramjet$tryset(name,"op",t)||(name op t))(rhs)`
+	/// `((t)=>$scramjet$tryset(name,"=",t)?t:(name=t))(rhs)`
 	Assignment {
 		name: Atom<'data>,
 		rhs: Span,
 		op: AssignmentOperator,
+	},
+	/// `$wrap(super.eval).call(this, ...args)`
+	SuperEvalCall {
+		callee: Span,
+		first_arg: Option<Span>,
+		optional: bool,
 	},
 	/// `ident,` -> `ident: cfg.wrapfn(ident),`
 	ShorthandObj {
@@ -349,16 +355,52 @@ impl<'alloc: 'data, 'data> RewriteType<'alloc, 'data> {
 					}
 				)
 			],
-			Self::Assignment { name, rhs, op } => smallvec![
-				change!(span!(span rhs start), AssignmentLeft { name, op }),
-				change!(
-					span!(rhs span end),
-					ClosingParen {
-						semi: false,
-						replace: true
-					}
-				)
-			],
+			Self::Assignment { name, rhs, op } => {
+				let mut out = smallvec![
+					change!(span!(span rhs start), AssignmentLeft { name, op }),
+					change!(
+						span!(end),
+						ClosingParen {
+							semi: false,
+							replace: false
+						}
+					),
+				];
+				if !matches!(op, AssignmentOperator::Assign) {
+					out.push(change!(
+						span!(end),
+						ClosingParen {
+							semi: false,
+							replace: false
+						}
+					));
+				}
+				out
+			}
+			Self::SuperEvalCall {
+				callee,
+				first_arg,
+				optional,
+			} => match first_arg {
+				Some(arg) => smallvec![
+					change!(Span::new(callee.start, callee.start), WrapFnLeft { enclose: false }),
+					change!(
+						Span::new(callee.end, arg.start),
+						Replace {
+							text: if optional { ")?.call(this," } else { ").call(this," }
+						}
+					),
+				],
+				None => smallvec![
+					change!(Span::new(callee.start, callee.start), WrapFnLeft { enclose: false }),
+					change!(
+						Span::new(callee.end, span.end),
+						Replace {
+							text: if optional { ")?.call(this)" } else { ").call(this)" }
+						}
+					),
+				],
+			},
 			Self::ShorthandObj { name } => {
 				smallvec![change!(span!(end), ShorthandObj { ident: name })]
 			}

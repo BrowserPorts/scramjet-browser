@@ -1,19 +1,123 @@
 import { unrewriteUrl } from "@rewriters/url";
 import { ScramjetClient } from "@client/index";
 import { isOwnScript } from "@client/nativeerror";
+import { pstAvailable } from "@/shared/incumbency";
 import { RAWFRAMES } from "@/symbols";
 import {
+	Array_join,
 	Error_prototype_toString,
 	Object_defineProperty,
+	Object_getOwnPropertyDescriptor,
 	Reflect_apply,
 	String,
+	String_indexOf,
+	String_slice,
 	String_split,
 } from "@/shared/snapshot";
 
 export const enabled = (client: ScramjetClient) =>
 	client.flagEnabled("cleanErrors") && !client.flagEnabled("realmExecution");
 
+function scrubPrefixUrls(text: string, client: ScramjetClient): string {
+	const prefixHref = client.context.prefix.href;
+	if (String_indexOf(text, prefixHref) === -1) return text;
+	let out = "";
+	let cursor = 0;
+	for (;;) {
+		const at = String_indexOf(text, prefixHref, cursor);
+		if (at === -1) {
+			out += String_slice(text, cursor);
+			break;
+		}
+		out += String_slice(text, cursor, at);
+		let end = at + prefixHref.length;
+		while (end < text.length) {
+			const ch = text[end];
+			if (
+				ch === " " ||
+				ch === "\t" ||
+				ch === "\n" ||
+				ch === "\r" ||
+				ch === ")" ||
+				ch === "," ||
+				ch === '"' ||
+				ch === "'"
+			) {
+				break;
+			}
+			end++;
+		}
+		// Strip trailing `:line:col` so unrewriteUrl sees the clean resource URL.
+		let urlEnd = end;
+		const colon2 = text.lastIndexOf(":", urlEnd - 1);
+		if (colon2 > at + prefixHref.length) {
+			const colon1 = text.lastIndexOf(":", colon2 - 1);
+			if (colon1 > at + prefixHref.length) {
+				const linePart = String_slice(text, colon1 + 1, colon2);
+				const colPart = String_slice(text, colon2 + 1, urlEnd);
+				if (/^\d+$/.test(linePart) && /^\d+$/.test(colPart)) {
+					urlEnd = colon1;
+				}
+			}
+		}
+		const rawUrl = String_slice(text, at, urlEnd);
+		const suffix = String_slice(text, urlEnd, end);
+		try {
+			out += unrewriteUrl(rawUrl, client.context) + suffix;
+		} catch {
+			out += rawUrl + suffix;
+		}
+		cursor = end;
+	}
+	return out;
+}
+
 export default function (client: ScramjetClient, _self: Self) {
+	if (!pstAvailable) {
+		// Non-V8 engines (Firefox/Safari): never install Error.prepareStackTrace,
+		// which does not exist natively there; scrub Error.prototype.stack instead.
+		const stackDesc = Object_getOwnPropertyDescriptor(
+			client.global.Error.prototype,
+			"stack",
+		);
+		if (stackDesc?.get && stackDesc.configurable) {
+			const nativeGet = stackDesc.get;
+			const wrappedGet = new Proxy(nativeGet, {
+				apply(target, thisArg, args) {
+					const raw = Reflect_apply(target, thisArg, args);
+					if (typeof raw !== "string") return raw;
+					const lines = String_split(raw, "\n");
+					const kept: string[] = [];
+					const FRAME_URL = /((?:https?|blob|data|file):[^\s)]+?):\d+:\d+/;
+					for (let i = 0; i < lines.length; i++) {
+						const line = lines[i];
+						const m = FRAME_URL.exec(line);
+						if (
+							m &&
+							isOwnScript(
+								m[1],
+								client.config.maskedfiles,
+								client.context.prefix,
+							)
+						) {
+							continue;
+						}
+						kept[kept.length] = scrubPrefixUrls(line, client);
+					}
+					return Array_join(kept, "\n");
+				},
+			});
+			client.box.unproxy.set(wrappedGet, nativeGet);
+			Object_defineProperty(client.global.Error.prototype, "stack", {
+				get: wrappedGet,
+				set: stackDesc.set,
+				enumerable: stackDesc.enumerable,
+				configurable: true,
+			});
+		}
+		return;
+	}
+
 	// v8 only. all we need to do is clean the scramjet urls from stack traces
 	const closure = (error: any, frames: any[]) => {
 		// scramjet reading a stack for itself wants the CallSites, not the string
@@ -76,13 +180,15 @@ export default function (client: ScramjetClient, _self: Self) {
 				try {
 					// splitting on the url rather than replaceAll, which a page can
 					// replace on String.prototype
-					frame = String_split(frame, shown).join(
+					frame = Array_join(
+						String_split(frame, shown),
 						unrewriteUrl(shown, client.context),
 					);
 				} catch {
 					// not one of ours; leave the frame alone
 				}
 			}
+			frame = scrubPrefixUrls(frame, client);
 
 			stack += "\n    at " + frame;
 		}

@@ -96,31 +96,36 @@ export function registerRewrites(
 
 const SCRAMTAG = "/*scramtag ";
 
-function extractTag(fn: string): [string, number, number] | null {
+function extractTag(
+	fn: string,
+	sourcemaps: SourceMaps,
+): [string, number, number] | null {
 	// every function rewritten will have a scramtag comment
 	// it will look like this:
 	// function name()[possible whitespace]/*scramtag [index] [tag]*/[possible whitespace]{ ... }
+	let searchFrom = 0;
+	for (;;) {
+		const start = String_indexOf(fn, SCRAMTAG, searchFrom);
+		// no scramtag, probably native function or stolen from scramjet
+		if (start === -1) return null;
 
-	const start = String_indexOf(fn, SCRAMTAG);
-	// no scramtag, probably native function or stolen from scramjet
-	if (start === -1) return null;
+		const end = String_indexOf(fn, "*/", start);
+		if (end === -1) {
+			return null;
+		}
 
-	const end = String_indexOf(fn, "*/", start);
-	if (end === -1) {
-		return null;
+		const tag = String_split(String_substring(fn, start + 2, end), " ");
+
+		if (
+			tag.length === 3 &&
+			tag[0] === "scramtag" &&
+			Number_isSafeInteger(+tag[1]) &&
+			Object_hasOwn(sourcemaps, tag[2])
+		) {
+			return [tag[2], start, +tag[1]];
+		}
+		searchFrom = end + 2;
 	}
-
-	const tag = String_split(String_substring(fn, start + 2, end), " ");
-
-	if (
-		tag.length !== 3 ||
-		tag[0] !== "scramtag" ||
-		!Number_isSafeInteger(+tag[1])
-	) {
-		return null;
-	}
-
-	return [tag[2], start, +tag[1]];
 }
 
 function doUnrewrite(
@@ -131,7 +136,7 @@ function doUnrewrite(
 	// Function.prototype
 	const stringified: string = Reflect_apply(ctx.fn, ctx.this, []);
 
-	const extracted = extractTag(stringified);
+	const extracted = extractTag(stringified, client.box.sourcemaps);
 	if (!extracted) return ctx.return(stringified);
 	const tag = extracted[0];
 	const tagOffset = extracted[1];
@@ -158,7 +163,7 @@ function doUnrewrite(
 
 	let end = i;
 	while (end < rewrites.length) {
-		if (getEnd(rewrites[end]) < fnEnd) end++;
+		if (getEnd(rewrites[end]) <= fnEnd) end++;
 		else break;
 	}
 	let newString = "";

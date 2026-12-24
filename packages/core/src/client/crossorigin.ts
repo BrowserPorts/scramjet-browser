@@ -23,6 +23,14 @@
 
 import type { ScramjetClient } from "@client/index";
 import type { AnyFunction } from "@/types";
+import { getClient } from "@client/clients";
+import { SCRAMJETCLIENT } from "@/symbols";
+import {
+	controllerNamespace,
+	keyedBuild,
+	runtimeNamespace,
+	wasmNamespace,
+} from "@/runtime-identity";
 import { serializeOriginKey } from "@client/shared/postmessage";
 import { isGeneratedFrameName } from "@client/helpers";
 import { incumbentFor } from "@client/shared/incumbency";
@@ -33,6 +41,7 @@ import {
 	Object_create,
 	Object_getOwnPropertyDescriptor,
 	Object_getPrototypeOf,
+	Object_keys,
 	Object_setPrototypeOf,
 	Reflect_apply,
 	Reflect_defineProperty,
@@ -150,16 +159,50 @@ function unrewriteWrappedProp(
  * Creates a non-constructible method in `viewer`'s own realm so its
  * `.constructor` belongs to `viewer.global`, not the target window's realm.
  */
+function isManagedWindow(viewer: ScramjetClient, candidate: Window): boolean {
+	try {
+		return !!(
+			getClient(candidate) ??
+			viewer.box.globals.get(candidate as unknown as Self) ??
+			(candidate as any)[SCRAMJETCLIENT]
+		);
+	} catch {
+		return true;
+	}
+}
+
+function isShimKeyFor(viewer: ScramjetClient, key: string | symbol): boolean {
+	if (key === SCRAMJETCLIENT) return true;
+	if (typeof key !== "string") return false;
+	const globals = viewer.config.globals;
+	if (!keyedBuild) return String_startsWith(key, "$scramjet");
+	if (String_startsWith(key, globals.wrappropertybase)) return true;
+	if (
+		key === runtimeNamespace ||
+		key === controllerNamespace ||
+		key === wasmNamespace
+	) {
+		return true;
+	}
+	const names = Object_keys(globals);
+	for (let i = 0; i < names.length; i++) {
+		if (globals[names[i] as keyof typeof globals] === key) return true;
+	}
+	return false;
+}
+
 function makeViewerMethod(
 	viewer: ScramjetClient,
 	name: string,
 	params: string,
 	impl: (thisArg: any, args: ArrayLike<any>) => any,
+	nativeTarget?: AnyFunction,
 ): AnyFunction {
+	let fn: AnyFunction | undefined;
 	const ViewerFunction = viewer.nativeStore.get("window")?.Function?.value;
 	if (typeof ViewerFunction === "function") {
 		try {
-			return new ViewerFunction(
+			fn = new ViewerFunction(
 				"__impl",
 				`return ({ ${name}(${params}) { return __impl(this, arguments); } }).${name};`,
 			)(impl);
@@ -168,20 +211,31 @@ function makeViewerMethod(
 		}
 	}
 
-	return function (this: any, ...args: any[]) {
-		return impl(this, args);
-	};
+	if (!fn) {
+		fn = function (this: any, ...args: any[]) {
+			return impl(this, args);
+		};
+	}
+	if (nativeTarget) {
+		viewer.box.unproxy.set(
+			fn,
+			viewer.box.unproxy.get(nativeTarget) ?? nativeTarget,
+		);
+	}
+	return fn;
 }
 
 function makeViewerGetter(
 	viewer: ScramjetClient,
 	name: string,
 	impl: (thisArg: any) => any,
+	nativeTarget?: AnyFunction,
 ): () => any {
+	let fn: (() => any) | undefined;
 	const ViewerFunction = viewer.nativeStore.get("window")?.Function?.value;
 	if (typeof ViewerFunction === "function") {
 		try {
-			return new ViewerFunction(
+			fn = new ViewerFunction(
 				"__impl",
 				"__gopd",
 				`return __gopd({ get ${name}() { return __impl(this); } }, "${name}").get;`,
@@ -191,20 +245,31 @@ function makeViewerGetter(
 		}
 	}
 
-	return function (this: any) {
-		return impl(this);
-	};
+	if (!fn) {
+		fn = function (this: any) {
+			return impl(this);
+		};
+	}
+	if (nativeTarget) {
+		viewer.box.unproxy.set(
+			fn,
+			viewer.box.unproxy.get(nativeTarget) ?? nativeTarget,
+		);
+	}
+	return fn;
 }
 
 function makeViewerSetter(
 	viewer: ScramjetClient,
 	name: string,
 	impl: (thisArg: any, value: any) => void,
+	nativeTarget?: AnyFunction,
 ): (value: any) => void {
+	let fn: ((value: any) => void) | undefined;
 	const ViewerFunction = viewer.nativeStore.get("window")?.Function?.value;
 	if (typeof ViewerFunction === "function") {
 		try {
-			return new ViewerFunction(
+			fn = new ViewerFunction(
 				"__impl",
 				"__gopd",
 				`return __gopd({ set ${name}(v) { __impl(this, v); } }, "${name}").set;`,
@@ -214,9 +279,18 @@ function makeViewerSetter(
 		}
 	}
 
-	return function (this: any, value: any) {
-		impl(this, value);
-	};
+	if (!fn) {
+		fn = function (this: any, value: any) {
+			impl(this, value);
+		};
+	}
+	if (nativeTarget) {
+		viewer.box.unproxy.set(
+			fn,
+			viewer.box.unproxy.get(nativeTarget) ?? nativeTarget,
+		);
+	}
+	return fn;
 }
 
 function getOrCreateCache(viewer: ScramjetClient): _WeakMap<Window, Window> {
@@ -406,16 +480,31 @@ function createCrossOriginLocation(
 		navigateCrossOrigin(viewer, realTarget, value, false);
 	};
 
+	const nativeLocReplace = Object_getOwnPropertyDescriptor(
+		viewer.global.location,
+		"replace",
+	)?.value;
+	const nativeLocHrefSet = Object_getOwnPropertyDescriptor(
+		viewer.global.location,
+		"href",
+	)?.set;
+
 	const replaceFn = makeViewerMethod(
 		viewer,
 		"replace",
 		"url",
 		(_thisArg, args) => doReplace(args[0]),
+		typeof nativeLocReplace === "function" ? nativeLocReplace : undefined,
 	);
 
-	const hrefSetter = makeViewerSetter(viewer, "href", (_thisArg, value) => {
-		doSetHref(value);
-	});
+	const hrefSetter = makeViewerSetter(
+		viewer,
+		"href",
+		(_thisArg, value) => {
+			doSetHref(value);
+		},
+		typeof nativeLocHrefSet === "function" ? nativeLocHrefSet : undefined,
+	);
 
 	return new Proxy(Object_create(null), {
 		get(_target, prop) {
@@ -551,23 +640,42 @@ export function wrapWindowFor(
 		return cachedLocation;
 	};
 
-	const blurFn = makeViewerMethod(viewer, "blur", "", (thisArg) => {
-		const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
-		const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
-		new tc.native.window(real).blur();
-	});
+	const viewerWinStore = viewer.nativeStore.get("window");
+	const blurFn = makeViewerMethod(
+		viewer,
+		"blur",
+		"",
+		(thisArg) => {
+			const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+			const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
+			new tc.native.window(real).blur();
+		},
+		viewerWinStore?.blur?.value,
+	);
 
-	const closeFn = makeViewerMethod(viewer, "close", "", (thisArg) => {
-		const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
-		const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
-		new tc.native.window(real).close();
-	});
+	const closeFn = makeViewerMethod(
+		viewer,
+		"close",
+		"",
+		(thisArg) => {
+			const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+			const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
+			new tc.native.window(real).close();
+		},
+		viewerWinStore?.close?.value,
+	);
 
-	const focusFn = makeViewerMethod(viewer, "focus", "", (thisArg) => {
-		const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
-		const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
-		new tc.native.window(real).focus();
-	});
+	const focusFn = makeViewerMethod(
+		viewer,
+		"focus",
+		"",
+		(thisArg) => {
+			const real = viewer.box.crossOriginWindows.get(thisArg) ?? thisArg;
+			const tc = viewer.box.globals.get(real as unknown as Self) ?? viewer;
+			new tc.native.window(real).focus();
+		},
+		viewerWinStore?.focus?.value,
+	);
 
 	// Per-viewer realm postMessage wrapper so `xwin.postMessage.constructor`
 	// belongs to `viewer`, while forwarding pst/bound incumbency cleanly.
@@ -608,6 +716,7 @@ export function wrapWindowFor(
 
 			return Reflect_apply(targetPostMessage, real, args);
 		},
+		viewerWinStore?.postMessage?.value,
 	);
 	viewer.box.incumbentSinks.add(postMessageFn);
 
@@ -659,7 +768,9 @@ export function wrapWindowFor(
 			case "opener": {
 				const op = nWin.opener as Window | null;
 
-				return op ? wrapWindowFor(viewer, op) : null;
+				return op && isManagedWindow(viewer, op)
+					? wrapWindowFor(viewer, op)
+					: null;
 			}
 			case "postMessage":
 				return postMessageFn;
@@ -694,6 +805,7 @@ export function wrapWindowFor(
 		(_thisArg, value) => {
 			navigateCrossOrigin(viewer, realTarget, value, false);
 		},
+		viewerWinStore?.location?.set,
 	);
 
 	// Viewer-realm getters for HTML CrossOriginProperties accessor descriptors.
@@ -711,8 +823,11 @@ export function wrapWindowFor(
 	];
 	for (let i = 0; i < accessorProps.length; i++) {
 		const name = accessorProps[i];
-		accessorGetters[name] = makeViewerGetter(viewer, name, () =>
-			Reflect_get(proxy, name),
+		accessorGetters[name] = makeViewerGetter(
+			viewer,
+			name,
+			() => Reflect_get(proxy, name),
+			viewerWinStore?.[name]?.get,
 		);
 	}
 
@@ -760,7 +875,9 @@ export function wrapWindowFor(
 					if (rawProp === "opener") {
 						const op = new tc.native.window(realTarget).opener as Window | null;
 
-						return op ? wrapWindowFor(viewer, op) : null;
+						return op && isManagedWindow(viewer, op)
+							? wrapWindowFor(viewer, op)
+							: null;
 					}
 					if (isFrameIndex(rawProp, readLength())) {
 						const child = Reflect_get(realTarget, rawProp) as
@@ -852,6 +969,7 @@ export function wrapWindowFor(
 		},
 		getOwnPropertyDescriptor(_target, prop) {
 			if (!isCrossOriginNow()) {
+				if (isShimKeyFor(viewer, prop)) return undefined;
 				const desc = Object_getOwnPropertyDescriptor(realTarget, prop);
 				if (!desc) return undefined;
 				// Dummy target has no own non-configurable properties, so report
@@ -914,7 +1032,12 @@ export function wrapWindowFor(
 		},
 		ownKeys() {
 			if (!isCrossOriginNow()) {
-				return Reflect_ownKeys(realTarget);
+				const raw = Reflect_ownKeys(realTarget);
+				const out: (string | symbol)[] = [];
+				for (let i = 0; i < raw.length; i++) {
+					if (!isShimKeyFor(viewer, raw[i])) out[out.length] = raw[i];
+				}
+				return out;
 			}
 
 			const len = readLength();

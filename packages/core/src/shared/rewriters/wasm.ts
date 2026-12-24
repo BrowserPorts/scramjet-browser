@@ -15,33 +15,37 @@ import {
 } from "@/shared/snapshot";
 
 let wasm_u8: Uint8Array | undefined;
+let wasmInitialized = false;
 export function setWasm(u8: Uint8Array | ArrayBuffer) {
 	wasm_u8 = ArrayBuffer_isView(u8) ? u8 : new _Uint8Array(u8);
+	wasmInitialized = false;
 }
 
 const MAGIC = "\0asm".split("").map((x) => x.charCodeAt(0));
 
 function initWasm() {
+	if (wasmInitialized) return;
 	if (!wasm_u8)
 		throw new Error("rewriter wasm not found (was setWasm called?)");
 
 	if (![...wasm_u8.slice(0, 4)].every((x, i) => x === MAGIC[i]))
 		throw new Error(
 			"rewriter wasm does not have wasm magic (was it fetched correctly?)\nrewriter wasm contents: " +
-				TextDecoder_decode(wasm_u8)
+				TextDecoder_decode(wasm_u8),
 		);
 
 	initSync({
 		module: new WebAssembly_Module(wasm_u8 as unknown as BufferSource),
 	});
+	wasmInitialized = true;
 }
 
 type RewriterBox = { rewriter: Rewriter; inUse: boolean };
 const rewriters: RewriterBox[] = [];
 export function getRewriter(
 	context: ScramjetContext,
-	meta: URLMeta
-): [Rewriter, () => void] {
+	meta: URLMeta,
+): [Rewriter, () => void, () => void] {
 	initWasm();
 
 	let obj: RewriterBox;
@@ -60,5 +64,18 @@ export function getRewriter(
 	}
 	obj.inUse = true;
 
-	return [obj.rewriter, () => (obj.inUse = false)];
+	let settled = false;
+	const release = () => {
+		if (settled) return;
+		settled = true;
+		obj.inUse = false;
+	};
+	const discard = () => {
+		if (settled) return;
+		settled = true;
+		const idx = rewriters.indexOf(obj);
+		if (idx !== -1) rewriters.splice(idx, 1);
+	};
+
+	return [obj.rewriter, release, discard];
 }
