@@ -175,33 +175,35 @@ export default function (client: ScramjetClient, self: Self) {
 						// succeeds, or deliver a single `{ failed: true }` bootstrap on
 						// rejection so queued RPCs fail immediately without leaking a stray
 						// message to page listeners.
-						parentTransport.linkWorkerTransport(channel.port2, channelId).then(
-							() => {
-								if (cleaned) return;
-								try {
-									new client.native.Worker(worker).postMessage(
-										{
-											[messageFields.workerBootstrap]: {
-												port: channel.port1,
+						parentTransport
+							.linkWorkerTransport(channel.port2, channelId, client.url.href)
+							.then(
+								() => {
+									if (cleaned) return;
+									try {
+										new client.native.Worker(worker).postMessage(
+											{
+												[messageFields.workerBootstrap]: {
+													port: channel.port1,
+												},
 											},
-										},
-										[channel.port1],
-									);
-								} catch {
+											[channel.port1],
+										);
+									} catch {
+										cleanup();
+									}
+								},
+								() => {
 									cleanup();
-								}
-							},
-							() => {
-								cleanup();
-								try {
-									new client.native.Worker(worker).postMessage({
-										[messageFields.workerBootstrap]: { failed: true },
-									});
-								} catch {
-									// ignore
-								}
-							},
-						);
+									try {
+										new client.native.Worker(worker).postMessage({
+											[messageFields.workerBootstrap]: { failed: true },
+										});
+									} catch {
+										// ignore
+									}
+								},
+							);
 					} else {
 						try {
 							new client.native.Worker(worker).postMessage({

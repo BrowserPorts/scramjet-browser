@@ -67,6 +67,19 @@ const EventTarget_dispatchEvent = EventTarget.prototype.dispatchEvent;
 const Window_opener =
 	Object.getOwnPropertyDescriptor(window, "opener")?.get ??
 	Object.getOwnPropertyDescriptor(Window.prototype, "opener")?.get;
+const wrappersByClient = new WeakMap<ScramjetClient, ExecutionContextWrapper>();
+
+function originOfUrl(url: string | undefined): string | null {
+	if (!url) return null;
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === "http:" || parsed.protocol === "https:"
+			? parsed.origin
+			: null;
+	} catch {
+		return null;
+	}
+}
 
 /**
  * The controller frame whose iframe holds the document at `win`, found by the iframes
@@ -158,7 +171,7 @@ class CookieMirror implements CookieSyncSink {
 			}
 
 			try {
-				this.jar.setCookies(entry.cookie, new URL(entry.url));
+				this.jar.setCookies(entry.cookie, new URL(entry.url), false);
 			} catch {
 				console.error("Failed to set cookie", entry);
 			}
@@ -201,9 +214,8 @@ export function load(init: Init) {
 			? ((globalThis as any)[SCRAMJETCLIENT] as ScramjetClient)
 			: undefined);
 	if (hooked !== undefined) {
-		// the reused window's jar is kept in step over its transport, so the
-		// cookies baked into this document are older than the ones it has
 		hooked.syncDocumentInit(sync);
+		wrappersByClient.get(hooked)?.onDocumentInit(init);
 		return;
 	}
 	if (init.sjconfig.flags.realmExecution) {
@@ -289,6 +301,7 @@ class ExecutionContextWrapper {
 	cookies: CookieMirror;
 	cookieJar: CookieJar;
 	transport: RemoteTransport;
+	originUrl: string | undefined;
 	private hidden = false;
 	// contexts inherited from this one run in this realm, so their own page
 	// events stop firing once this page goes
@@ -303,11 +316,15 @@ class ExecutionContextWrapper {
 		// as the window it came from
 		this.cookies = inherited?.cookies ?? new CookieMirror(new CookieJar());
 		this.cookieJar = this.cookies.jar;
+		this.originUrl = inherited?.originUrl;
 		if (!inherited) this.cookieJar.load(this.init.cookies);
 
 		const channel = new MessageChannel();
 		this.transport = new RemoteTransport(channel.port1, {
-			cookies: this.cookies,
+			cookies: {
+				apply: (update) => this.cookies.apply(update),
+				track: (entries, applied) => this.cookies.track(entries, applied),
+			},
 		});
 		const controller =
 			sw ??
@@ -357,12 +374,48 @@ class ExecutionContextWrapper {
 		);
 
 		this.injectScramjet();
+		wrappersByClient.set(this.client, this);
+		this.originUrl = this.readLogicalUrl() ?? this.originUrl;
+		this.transport.setCookieReceiver(!this.hidden, this.originUrl);
+	}
+
+	private readLogicalUrl(): string | undefined {
+		try {
+			const url = this.client.url;
+			if (url.protocol === "http:" || url.protocol === "https:") {
+				return url.href;
+			}
+		} catch {
+			// opaque / about:blank
+		}
+		return undefined;
+	}
+
+	onDocumentInit(init: Init): void {
+		const nextUrl = this.readLogicalUrl();
+		const prevOrigin = originOfUrl(this.originUrl);
+		const nextOrigin = originOfUrl(nextUrl);
+		if (prevOrigin !== nextOrigin) {
+			// Reused window navigated to a different origin (e.g. initial
+			// about:blank -> real page): detach from any shared mirror and load
+			// the new origin's scoped cookies before requesting a fresh snapshot.
+			const freshJar = new CookieJar();
+			freshJar.load(init.cookies);
+			this.cookies = new CookieMirror(freshJar);
+			this.cookieJar = freshJar;
+			this.client.context.cookieJar = freshJar;
+			this.originUrl = nextUrl;
+			this.transport.setCookieReceiver(!this.hidden, this.originUrl);
+		} else if (nextUrl && !this.originUrl) {
+			this.originUrl = nextUrl;
+			this.transport.setCookieReceiver(!this.hidden, this.originUrl);
+		}
 	}
 
 	private setHidden(hidden: boolean): undefined {
 		if (this.hidden === hidden) return undefined;
 		this.hidden = hidden;
-		this.transport.setCookieReceiver(!hidden);
+		this.transport.setCookieReceiver(!hidden, this.originUrl);
 		for (const dependent of this.dependents) dependent.setHidden(hidden);
 		return undefined;
 	}

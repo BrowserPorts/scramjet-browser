@@ -1,4 +1,5 @@
 import { type Cookie, cookieListFor } from "@/shared/cookie";
+import { isPotentiallyTrustworthy, isPublicSuffix } from "@/shared/domain";
 import { Arguments, Returns, idlUSVString } from "@client/webidl";
 import { parse as parseSetCookie } from "@/shared/set-cookie-parser";
 
@@ -23,7 +24,22 @@ import {
 
 export const enabled = (_client: ScramjetClient, self: Self) =>
 	"CookieStore" in self;
-export default function (client: ScramjetClient, _self: Self) {
+export default function (client: ScramjetClient, self: Self) {
+	const assertAccessible = (method: string): void => {
+		if (
+			client.sandboxedOrigin ||
+			client.siteOrigin === null ||
+			client.siteOrigin === "null" ||
+			!isPotentiallyTrustworthy(client.url)
+		) {
+			throw client.errors.domException("SecurityError", {
+				execute: method,
+				on: "CookieStore",
+				detail: "The operation is insecure.",
+			});
+		}
+	};
+
 	/**
 	 * A stored cookie as the Cookie Store API reports it.
 	 *
@@ -70,7 +86,7 @@ export default function (client: ScramjetClient, _self: Self) {
 
 			if (parsed.href !== current.href) {
 				throw new TypeError(
-					"Cookies can only be read for the current document's URL."
+					"Cookies can only be read for the current document's URL.",
 				);
 			}
 		}
@@ -88,30 +104,24 @@ export default function (client: ScramjetClient, _self: Self) {
 
 	/**
 	 * WebIDL overload resolution between a `(USVString)` and a `(dictionary)`
-	 * overload of the same arity: an object — a function counts — picks the
-	 * dictionary, and so do null and undefined, because step 12 sends both to
-	 * a dictionary-typed entry when there is one. Everything else, a number
-	 * included, is converted as a string.
+	 * overload of the same arity: an object (including `document.all`, whose
+	 * `typeof` is `"undefined"` per Annex B) or function picks the dictionary,
+	 * and so do null and undefined. Everything else is converted as a string.
 	 * https://webidl.spec.whatwg.org/#es-overloads
 	 */
 	const isDictionaryArgument = (value: unknown): boolean =>
 		value === undefined ||
 		value === null ||
+		typeof value === "undefined" ||
 		typeof value === "object" ||
 		typeof value === "function";
 
 	/**
 	 * The `(CookieStoreGetOptions)` overload of `get` and `getAll`.
-	 *
-	 * https://cookiestore.spec.whatwg.org/#dom-cookiestore-get-options step 5
-	 * makes an empty dictionary a TypeError — `get()` and `get({})` both reject.
-	 * `getAll` has no such step, because `getAll()` is the documented way to ask
-	 * for every cookie, so the rejection is the caller's to opt into. An empty
-	 * *string* name is a member that is present, and does not trip it.
 	 */
 	const queryOptions = (
 		value: unknown,
-		rejectEmpty: boolean
+		rejectEmpty: boolean,
 	): CookieListItem[] => {
 		const { name, url } = readCookieStoreGetOptions(value);
 
@@ -122,252 +132,296 @@ export default function (client: ScramjetClient, _self: Self) {
 		return query(name, url);
 	};
 
-	/**
-	 * The converted members of a write, whichever of the four call shapes
-	 * produced it. `CookieInit` is the widest of them, so the reader's own
-	 * output type is the shape — declaring it again by hand is a second copy of
-	 * the member list to keep in step with {@link readCookieInit}.
-	 */
 	type WriteInit = ReturnType<typeof readCookieInit>;
 
 	/**
 	 * https://cookiestore.spec.whatwg.org/#set-a-cookie
 	 *
-	 * The Set-Cookie text for a write, or null when the write is invalid.
-	 *
-	 * Null means "hand this to the native store", not "throw". Every rejection
-	 * that returns null is one the browser makes too, so the page gets the
-	 * browser's own message instead of our approximation of it, which is the
-	 * same bargain `compileIDLValidator` strikes for arguments. The two
-	 * rejections that throw instead are marked where they sit: for those,
-	 * delegating would have the native write for real.
-	 *
-	 * The native cannot write as a side effect of a delegated call. Every write
-	 * handed over is one the browser rejects on its own terms — a ';' or '=' in
-	 * the name, a dotted domain, a path with no leading slash, a __Host-
-	 * violation, a pair the parser would not take — none of which depend on
-	 * which origin is asking. What it receives is the {@link WriteInit} we built
-	 * out of already-converted values, never the page's own object, whose
-	 * getters have run once and must not run a second time.
-	 *
-	 * Writes are serialized rather than applied structurally so they go through
-	 * the identical path as the `document.cookie` setter — one jar, mutually
-	 * visible, one sync message. The jar's own parser is the authority on what
-	 * that path accepts, so it does the pair-level checking; anything it drops
-	 * would be a write that silently vanished.
+	 * Validates and serializes a CookieStore write locally — never delegating
+	 * to the native `CookieStore`, which would validate against the proxy
+	 * origin or leak real proxy-origin cookies.
 	 */
-	const serialize = (init: WriteInit): string | null => {
+	const serialize = (init: WriteInit, method: string): string => {
+		const fail = (detail: string): never => {
+			throw client.errors.typeError({
+				execute: method,
+				on: "CookieStore",
+				detail,
+			});
+		};
+
 		const { name, value } = init;
 
-		// these three have to come first, because they are the ones the parser
-		// would not catch: a ';' reads back as an attribute boundary and an '='
-		// as a name/value split, so the text would round-trip to a *different*
-		// cookie rather than to nothing
-		if (String_indexOf(name, ";") !== -1) return null;
-		if (String_indexOf(name, "=") !== -1) return null;
-		if (String_indexOf(value, ";") !== -1) return null;
-		if (name === "" && String_indexOf(value, "=") !== -1) return null;
+		if (String_indexOf(name, ";") !== -1) {
+			fail("Cookie name cannot contain ';'.");
+		}
+		if (String_indexOf(name, "=") !== -1) {
+			fail("Cookie name cannot contain '='.");
+		}
+		if (String_indexOf(value, ";") !== -1) {
+			fail("Cookie value cannot contain ';'.");
+		}
+		if (name === "" && String_indexOf(value, "=") !== -1) {
+			fail("Cookie value cannot contain '=' if the name is empty.");
+		}
 
 		let domain = init.domain;
 		if (domain !== null) {
 			domain = String_toLowerCase(domain);
-			// the leading dot is a Set-Cookie spelling, not a value this API takes
-			if (String_startsWith(domain, ".")) return null;
+			if (String_startsWith(domain, ".")) {
+				fail("Cookie domain cannot start with '.'.");
+			}
 
-			// the one rejection that cannot be delegated. every other check here
-			// is about the cookie alone, so the native reaches the same verdict —
-			// but this one is about the *host*, and the native would compare
-			// against the proxy's rather than the site's. handing it over could
-			// mean a domain that happens to match the proxy, which the native
-			// would accept and write for real
-			//
-			// `client.url`, because that is the URL `commit` keys the jar write on:
-			// a check against any other host would authorize a cookie that then
-			// lands somewhere else. in particular not `scopeUrl`, which is built
-			// from `scopeOrigin` — an opaque document's is a per-client random
-			// `about-opaque://` stand-in with no real host, and its docblock says
-			// outright never to compare against it. a document with no host at all,
-			// an `about:blank` frame, then rejects every `domain` here, which is
-			// the right answer: its jar bucket is keyed on the empty hostname too,
-			// so a domain cookie it wrote is one it could never read back
 			const host = String_toLowerCase(client.url.hostname);
 			const suffix = String_substring(host, host.length - domain.length - 1);
 			if (domain !== host && suffix !== `.${domain}`) {
-				throw new TypeError(
-					"Cookie domain must domain-match the current host."
-				);
+				fail("Cookie domain must domain-match the current host.");
+			}
+			// Reject public suffixes (when different from host, already rejected
+			// above, or when equal to a public suffix like a bare TLD; CookieStore
+			// also rejects explicit domain matching a public suffix on non-localhost).
+			if (isPublicSuffix(domain) && domain !== host) {
+				fail("Cookie domain cannot be a public suffix.");
 			}
 		}
 
 		let path = init.path;
-		if (!String_startsWith(path, "/")) return null;
-		// the second rejection that cannot be delegated, and for the opposite
-		// reason to the domain one: the spec does not reject a ';' in `path` at
-		// all, so the native would accept it and set it structurally, where we
-		// build header text. `path: "/x;Domain=victim.com;Path=/"` reads back out
-		// of the jar's parser as a *different* cookie scoped to another site's
-		// host, and handing it to the native instead would write a real cookie on
-		// the proxy origin — the same leak from the other end
-		if (hasHeaderMetacharacter(path)) {
-			throw new TypeError(
-				"Cookie path must not contain ';' or a control character."
-			);
+		if (!String_startsWith(path, "/")) {
+			fail("Cookie path must start with '/'.");
 		}
-		// the spec appends the slash, so `path: "/foo"` scopes to "/foo/" and
-		// does not match "/foo" itself
+		if (hasHeaderMetacharacter(path)) {
+			fail("Cookie path must not contain ';' or a control character.");
+		}
+		// Per CookieStore spec, append trailing '/' if not already present.
 		if (path[path.length - 1] !== "/") path += "/";
 
-		// __Host- additionally requires Secure, which every write here is
 		if (String_startsWith(String_toLowerCase(name), "__host-")) {
-			if (domain !== null || path !== "/") return null;
+			if (domain !== null || path !== "/") {
+				fail(
+					"Cookies with '__Host-' prefix must have a null domain and path '/'.",
+				);
+			}
 		}
 
 		let cookie = `${name}=${value}`;
 		if (domain !== null) cookie += `; Domain=${domain}`;
 		cookie += `; Path=${path}`;
 		if (init.expires !== null) cookie += `; Max-Age=${toMaxAge(init.expires)}`;
-		// this API only ever writes secure cookies
 		cookie += `; Secure; SameSite=${init.sameSite}`;
 		if (init.partitioned) cookie += "; Partitioned";
 
-		// control characters, an oversized pair, an empty pair. the parser drops
-		// those silently, which is right for a header off the wire and wrong
-		// here, so ask it before committing rather than restating its rules
-		if (parseSetCookie(cookie).length === 0) return null;
+		if (parseSetCookie(cookie).length === 0) {
+			fail("Cookie name or value is invalid.");
+		}
 
 		return cookie;
 	};
 
-	const commit = async (cookie: string): Promise<void> => {
+	const findMatchingCookie = (
+		name: string,
+		domain: string | null,
+		path: string,
+	): CookieListItem | null => {
+		const normPath = path[path.length - 1] === "/" ? path : path + "/";
+		const host = String_toLowerCase(client.url.hostname);
+		const normDomain =
+			domain === null
+				? null
+				: isPublicSuffix(String_toLowerCase(domain)) &&
+					  String_toLowerCase(domain) === host
+					? null
+					: String_toLowerCase(domain);
+		const list = cookieListFor(client.context.cookieJar, client.url, true);
+		for (const c of drain(list)) {
+			const item = toCookieListItem(c);
+			if (
+				item.name === name &&
+				item.domain === normDomain &&
+				item.path === normPath
+			) {
+				return item;
+			}
+		}
+		return null;
+	};
+
+	const dispatchChange = (
+		target: CookieStore,
+		before: CookieListItem | null,
+		after: CookieListItem | null,
+	): void => {
+		const NativeChangeEvent =
+			client.nativeStore.get("window")?.CookieChangeEvent?.value ??
+			(self as unknown as { CookieChangeEvent?: typeof CookieChangeEvent })
+				.CookieChangeEvent;
+		if (typeof NativeChangeEvent !== "function") return;
+		if (after) {
+			if (
+				before &&
+				before.value === after.value &&
+				before.expires === after.expires &&
+				before.sameSite === after.sameSite &&
+				before.partitioned === after.partitioned
+			) {
+				return;
+			}
+			const ev = new NativeChangeEvent("change", {
+				changed: [after],
+				deleted: [],
+			});
+			client.dispatchEvent(target, ev);
+		} else if (before) {
+			const ev = new NativeChangeEvent("change", {
+				changed: [],
+				deleted: [{ ...before, value: undefined } as CookieListItem],
+			});
+			client.dispatchEvent(target, ev);
+		}
+	};
+
+	const commit = async (
+		target: CookieStore,
+		init: WriteInit,
+		cookie: string,
+	): Promise<void> => {
+		const before = findMatchingCookie(init.name, init.domain, init.path);
 		await client.context.cookieJar.setCookies(cookie, client.url, true);
 		// unlike the `document.cookie` setter this awaits the sync: the returned
 		// promise is what a caller sequences a following fetch() behind, so it
 		// has to mean the cookie will actually be on that request
 		await client.init.sendSetCookie([{ url: client.url, cookie }]);
+		const after = findMatchingCookie(init.name, init.domain, init.path);
+		dispatchChange(target, before, after);
 	};
 
-	client.Intercept(class extends CookieStore {
-		@Returns("Promise<CookieListItem?>")
-		@Arguments("optional (USVString or CookieStoreGetOptions)")
-		async get(
-			nameOrOptions?: string | CookieStoreGetOptions
-		): Promise<CookieListItem | null> {
-			void new client.native.CookieStore(this).onchange;
+	client.Intercept(
+		class extends CookieStore {
+			@Returns("Promise<CookieListItem?>")
+			@Arguments("optional (USVString or CookieStoreGetOptions)")
+			async get(
+				nameOrOptions?: string | CookieStoreGetOptions,
+			): Promise<CookieListItem | null> {
+				void new client.native.CookieStore(this).onchange;
+				assertAccessible("get");
 
-			const items = isDictionaryArgument(nameOrOptions)
-				? queryOptions(nameOrOptions, true)
-				: query(idlUSVString(nameOrOptions));
+				const items = isDictionaryArgument(nameOrOptions)
+					? queryOptions(nameOrOptions, true)
+					: query(idlUSVString(nameOrOptions));
 
-			return items.length ? items[0] : null;
-		}
-
-		@Returns("Promise<CookieList>")
-		@Arguments("optional (USVString or CookieStoreGetOptions)")
-		async getAll(
-			nameOrOptions?: string | CookieStoreGetOptions
-		): Promise<CookieList> {
-			void new client.native.CookieStore(this).onchange;
-
-			return isDictionaryArgument(nameOrOptions)
-				? queryOptions(nameOrOptions, false)
-				: query(idlUSVString(nameOrOptions));
-		}
-
-		// `set` is the one member whose overloads differ in arity rather than
-		// in type, so the argument *count* picks it — `set("a", undefined)` is
-		// the two-argument form with the value "undefined", while `set("a")` is
-		// the dictionary form and fails to convert.
-		@Returns("Promise<undefined>")
-		@Arguments("(USVString or CookieInit)", "optional USVString")
-		async set(
-			nameOrOptions: string | CookieInit,
-			value?: string
-		): Promise<void> {
-			void new client.native.CookieStore(this).onchange;
-
-			if (arguments.length > 1) {
-				const init: WriteInit = {
-					name: idlUSVString(nameOrOptions),
-					value: idlUSVString(value),
-					domain: null,
-					path: "/",
-					expires: null,
-					sameSite: "strict",
-					partitioned: false,
-				};
-				const cookie = serialize(init);
-
-				return cookie === null ? super.set(init) : commit(cookie);
+				return items.length ? items[0] : null;
 			}
 
-			const {
-				domain,
-				expires,
-				name,
-				partitioned,
-				path,
-				sameSite,
-				value: cookieValue,
-			} = readCookieInit(nameOrOptions);
+			@Returns("Promise<CookieList>")
+			@Arguments("optional (USVString or CookieStoreGetOptions)")
+			async getAll(
+				nameOrOptions?: string | CookieStoreGetOptions,
+			): Promise<CookieList> {
+				void new client.native.CookieStore(this).onchange;
+				assertAccessible("getAll");
 
-			const init: WriteInit = {
-				name,
-				value: cookieValue,
-				domain,
-				path,
-				expires,
-				sameSite,
-				partitioned,
-			};
-			const cookie = serialize(init);
+				return isDictionaryArgument(nameOrOptions)
+					? queryOptions(nameOrOptions, false)
+					: query(idlUSVString(nameOrOptions));
+			}
 
-			return cookie === null ? super.set(init) : commit(cookie);
-		}
+			// `set` is the one member whose overloads differ in arity rather than
+			// in type, so the argument *count* picks it — `set("a", undefined)` is
+			// the two-argument form with the value "undefined", while `set("a")` is
+			// the dictionary form and fails to convert.
+			@Returns("Promise<undefined>")
+			@Arguments("(USVString or CookieInit)", "optional USVString")
+			async set(
+				nameOrOptions: string | CookieInit,
+				value?: string,
+			): Promise<void> {
+				void new client.native.CookieStore(this).onchange;
+				assertAccessible("set");
 
-		/** A delete is a write of an empty value that already expired. */
-		@Returns("Promise<undefined>")
-		@Arguments("(USVString or CookieStoreDeleteOptions)")
-		async delete(
-			nameOrOptions: string | CookieStoreDeleteOptions
-		): Promise<void> {
-			void new client.native.CookieStore(this).onchange;
+				if (arguments.length > 1) {
+					const init: WriteInit = {
+						name: idlUSVString(nameOrOptions),
+						value: idlUSVString(value),
+						domain: null,
+						path: "/",
+						expires: null,
+						sameSite: "strict",
+						partitioned: false,
+					};
+					const cookie = serialize(init, "set");
 
-			const expired = {
-				value: "",
-				// the epoch is unconditionally in the past, which is the jar's
-				// signal to drop the record rather than store a dead one
-				expires: 0,
-				sameSite: "strict" as const,
-			};
+					return commit(this, init, cookie);
+				}
 
-			if (!isDictionaryArgument(nameOrOptions)) {
+				const {
+					domain,
+					expires,
+					name,
+					partitioned,
+					path,
+					sameSite,
+					value: cookieValue,
+				} = readCookieInit(nameOrOptions);
+
+				const init: WriteInit = {
+					name,
+					value: cookieValue,
+					domain,
+					path,
+					expires,
+					sameSite,
+					partitioned,
+				};
+				const cookie = serialize(init, "set");
+
+				return commit(this, init, cookie);
+			}
+
+			/** A delete is a write of an empty value that already expired. */
+			@Returns("Promise<undefined>")
+			@Arguments("(USVString or CookieStoreDeleteOptions)")
+			async delete(
+				nameOrOptions: string | CookieStoreDeleteOptions,
+			): Promise<void> {
+				void new client.native.CookieStore(this).onchange;
+				assertAccessible("delete");
+
+				const expired = {
+					value: "",
+					// the epoch is unconditionally in the past, which is the jar's
+					// signal to drop the record rather than store a dead one
+					expires: 0,
+					sameSite: "strict" as const,
+				};
+
+				if (!isDictionaryArgument(nameOrOptions)) {
+					const init: WriteInit = {
+						...expired,
+						name: idlUSVString(nameOrOptions),
+						domain: null,
+						path: "/",
+						partitioned: false,
+					};
+					const cookie = serialize(init, "delete");
+
+					return commit(this, init, cookie);
+				}
+
+				const { domain, name, partitioned, path } =
+					readCookieStoreDeleteOptions(nameOrOptions);
+
 				const init: WriteInit = {
 					...expired,
-					name: idlUSVString(nameOrOptions),
-					domain: null,
-					path: "/",
-					partitioned: false,
+					name,
+					domain,
+					path,
+					partitioned,
 				};
-				const cookie = serialize(init);
+				const cookie = serialize(init, "delete");
 
-				return cookie === null ? super.delete(init) : commit(cookie);
+				return commit(this, init, cookie);
 			}
-
-			const { domain, name, partitioned, path } =
-				readCookieStoreDeleteOptions(nameOrOptions);
-
-			const init: WriteInit = {
-				...expired,
-				name,
-				domain,
-				path,
-				partitioned,
-			};
-			const cookie = serialize(init);
-
-			return cookie === null ? super.delete(init) : commit(cookie);
-		}
-	});
+		},
+	);
 }
 
 /**

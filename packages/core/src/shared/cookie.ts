@@ -10,6 +10,7 @@ import {
 	_Date,
 	_Map,
 } from "@/shared/snapshot";
+import { isPotentiallyTrustworthy, isPublicSuffix } from "@/shared/domain";
 import parse from "./set-cookie-parser";
 
 export type Cookie = {
@@ -24,6 +25,7 @@ export type Cookie = {
 	httpOnly?: boolean;
 	sameSite?: string; // "strict"|"lax"|"none" or titlecase variants from parsers
 	partitioned?: boolean;
+	createdAt?: number;
 };
 
 export type SameSiteContext = "strict" | "lax" | "cross-site";
@@ -86,7 +88,7 @@ export interface CookieStore {
 	getCookies(
 		url: URL,
 		fromJs: boolean,
-		sameSiteContext?: SameSiteContext
+		sameSiteContext?: SameSiteContext,
 	): string;
 	/**
 	 * The matching cookies as records, for the Cookie Store API. A store
@@ -95,23 +97,31 @@ export interface CookieStore {
 	getCookieList?(
 		url: URL,
 		fromJs: boolean,
-		sameSiteContext?: SameSiteContext
+		sameSiteContext?: SameSiteContext,
 	): Cookie[];
 	setCookies(
 		cookieString: string,
 		url: URL,
-		fromJs?: boolean
+		fromJs?: boolean,
 	): unknown | Promise<unknown>;
 	load(cookies: string | Record<string, Cookie>): unknown;
 	clear(): unknown | Promise<unknown>;
 	dump(): string;
+	/**
+	 * Serializes only the non-expired cookies applicable to `url`'s domain
+	 * suffix chain (excluding parent host-only cookies and, when `fromJs` is
+	 * true, HttpOnly cookies) so pages never receive other sites' cookies.
+	 */
+	dumpForOrigin?(url: URL, fromJs?: boolean): string;
 	getRequestCookieHeader?(
-		context: CookieRequestContext
+		context: CookieRequestContext,
 	): string | Promise<string>;
-	setResponseCookies?(context: CookieResponseContext): unknown | Promise<unknown>;
+	setResponseCookies?(
+		context: CookieResponseContext,
+	): unknown | Promise<unknown>;
 	getDocumentCookie?(context: DocumentCookieContext): string;
 	setDocumentCookie?(
-		context: DocumentSetCookieContext
+		context: DocumentSetCookieContext,
 	): unknown | Promise<unknown>;
 }
 
@@ -123,7 +133,7 @@ export interface CookieStore {
 export function cookieListFor(
 	store: CookieStore,
 	url: URL,
-	fromJs: boolean
+	fromJs: boolean,
 ): Cookie[] {
 	if (store.getCookieList) return store.getCookieList(url, fromJs);
 	const list: Cookie[] = [];
@@ -145,6 +155,23 @@ export function cookieListFor(
 	return list;
 }
 
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+function isIpLiteral(host: string): boolean {
+	return IPV4_RE.test(host) || host.includes(":");
+}
+
+/** RFC 6265 §5.1.3 domain-match check on lowercased, dot-stripped hosts. */
+export function cookieDomainMatches(host: string, domain: string): boolean {
+	if (host === domain) return true;
+	if (isIpLiteral(host) || isIpLiteral(domain)) return false;
+	return host.endsWith("." + domain);
+}
+
+function canonicalCookieId(c: Cookie): string {
+	return `${c.hostOnly ? "H" : "D"}:${c.domain}@${c.path}@${c.name}`;
+}
+
 export class CookieJar implements CookieStore {
 	/** scramjet's own jar is persisted by whoever holds it, through `dump` and `load` */
 	readonly ownsPersistence = true;
@@ -154,13 +181,12 @@ export class CookieJar implements CookieStore {
 	}
 
 	setDocumentCookie(context: DocumentSetCookieContext): boolean {
-		this.setCookies(context.cookie, context.url);
-
-		return true;
+		return this.setCookies(context.cookie, context.url, true);
 	}
 	private cookies: Record<string, Cookie> = {};
-	// Index by domain (without leading dot)
+	// Index by lowercased domain (without leading dot)
 	private byDomain: _Map<string, Cookie[]> = new _Map();
+	private nextOrder = 1;
 
 	private defaultPath(url: URL): string {
 		const pathname = url.pathname;
@@ -202,54 +228,127 @@ export class CookieJar implements CookieStore {
 		delete this.cookies[id];
 	}
 
-	setCookies(cookieString: string, url: URL) {
+	setCookies(cookieString: string, url: URL, fromJs = false): boolean {
 		const parsedCookies = parse(cookieString);
+		const requestHost = url.hostname.toLowerCase();
+		const secureOrigin = isPotentiallyTrustworthy(url);
+		const now = _Date.now();
+		let accepted = false;
 
 		for (const parsedCookie of parsedCookies) {
-			const lowerName = parsedCookie.name.toLowerCase();
+			// RFC 6265 §5.3: non-HTTP APIs (document.cookie / CookieStore) cannot set HttpOnly.
+			if (fromJs && parsedCookie.httpOnly) continue;
 
+			// Secure cookies require a potentially trustworthy origin.
+			if (parsedCookie.secure && !secureOrigin) continue;
+
+			// Partitioned cookies require the Secure attribute.
+			if (parsedCookie.partitioned && !parsedCookie.secure) continue;
+
+			// SameSite=None requires the Secure attribute.
+			const rawSameSite = parsedCookie.sameSite?.toLowerCase();
+			if (rawSameSite === "none" && !parsedCookie.secure) continue;
+
+			const lowerName = parsedCookie.name.toLowerCase();
 			if (lowerName.startsWith("__secure-")) {
-				if (!parsedCookie.secure) continue;
+				if (!parsedCookie.secure || !secureOrigin) continue;
 			} else if (lowerName.startsWith("__host-")) {
-				if (!parsedCookie.secure) continue;
+				if (!parsedCookie.secure || !secureOrigin) continue;
 				if (parsedCookie.domain) continue;
 				if (parsedCookie.path !== "/") continue;
 			}
 
-			const hostOnly = !parsedCookie.domain;
-			const expiresTime = parsedCookie.expires?.getTime();
-			const expires = Number_isFinite(expiresTime) ? expiresTime : undefined;
-			const cookie: Cookie = {
-				...parsedCookie,
-				hostOnly,
-				expires,
-			};
+			let hostOnly = true;
+			let domainKey = requestHost;
 
-			if (!cookie.domain) cookie.domain = url.hostname;
-			if (!cookie.domain.startsWith(".")) cookie.domain = "." + cookie.domain;
-			if (!cookie.path || !cookie.path.startsWith("/")) {
-				cookie.path = this.defaultPath(url);
-			}
-			if (!cookie.sameSite) cookie.sameSite = "lax";
-
-			const id = `${cookie.domain}@${cookie.path}@${cookie.name}`;
-
-			if (typeof cookie.maxAge === "number") {
-				if (!Number_isFinite(cookie.maxAge)) {
-					delete cookie.maxAge;
-				} else if (cookie.maxAge <= 0) {
-					this.removeById(id);
-					continue;
+			if (parsedCookie.domain !== undefined && parsedCookie.domain !== "") {
+				const trimmed = parsedCookie.domain.trim().toLowerCase();
+				const stripped = trimmed.startsWith(".") ? trimmed.slice(1) : trimmed;
+				if (!stripped || stripped.startsWith(".")) continue;
+				if (!cookieDomainMatches(requestHost, stripped)) continue;
+				if (isPublicSuffix(stripped)) {
+					// RFC 6265 §5.3 step 5: if Domain is a public suffix, ignore the
+					// Domain attribute when it equals the request host (storing a
+					// host-only cookie), otherwise reject outright.
+					if (stripped === requestHost) {
+						hostOnly = true;
+						domainKey = requestHost;
+					} else {
+						continue;
+					}
 				} else {
-					cookie.expires = _Date.now() + cookie.maxAge * 1000;
+					hostOnly = false;
+					domainKey = stripped;
 				}
 			}
 
+			const path =
+				parsedCookie.path && parsedCookie.path.startsWith("/")
+					? parsedCookie.path
+					: this.defaultPath(url);
+			const sameSite =
+				rawSameSite === "strict" ||
+				rawSameSite === "lax" ||
+				rawSameSite === "none"
+					? rawSameSite
+					: "lax";
+
+			const expiresTime = parsedCookie.expires?.getTime();
+			let expires = Number_isFinite(expiresTime) ? expiresTime : undefined;
+			let maxAge: number | undefined;
+
+			// Max-Age takes precedence over Expires per RFC 6265 §5.3.
+			let deleteCookie = false;
+			if (typeof parsedCookie.maxAge === "number") {
+				if (Number_isFinite(parsedCookie.maxAge)) {
+					if (parsedCookie.maxAge <= 0) {
+						deleteCookie = true;
+					} else {
+						maxAge = parsedCookie.maxAge;
+						expires = now + parsedCookie.maxAge * 1000;
+					}
+				}
+			} else if (expires !== undefined && expires <= now) {
+				deleteCookie = true;
+			}
+
+			const storedDomain = "." + domainKey;
+			const cookie: Cookie = {
+				name: parsedCookie.name,
+				value: parsedCookie.value,
+				domain: storedDomain,
+				path,
+				hostOnly,
+				sameSite,
+				...(expires !== undefined ? { expires } : {}),
+				...(maxAge !== undefined ? { maxAge } : {}),
+				...(parsedCookie.secure ? { secure: true } : {}),
+				...(parsedCookie.httpOnly ? { httpOnly: true } : {}),
+				...(parsedCookie.partitioned ? { partitioned: true } : {}),
+			};
+			const id = canonicalCookieId(cookie);
 			const prev = this.cookies[id];
+
+			// JS cannot overwrite or expire an existing HttpOnly cookie, and an
+			// insecure origin cannot overwrite or expire an existing Secure cookie.
+			if (fromJs && prev?.httpOnly) continue;
+			if (!secureOrigin && prev?.secure) continue;
+
+			if (deleteCookie) {
+				this.removeById(id);
+				accepted = true;
+				continue;
+			}
+
+			// Preserve creation order when updating an existing cookie (RFC 6265 §5.3 step 11.3).
+			cookie.createdAt = prev?.createdAt ?? this.nextOrder++;
 			if (prev) this.unindexCookie(prev);
 			this.cookies[id] = cookie;
 			this.indexCookie(cookie);
+			accepted = true;
 		}
+
+		return accepted;
 	}
 
 	// SameSite enforcement context passed to getCookieList / getCookies.
@@ -263,12 +362,14 @@ export class CookieJar implements CookieStore {
 	getCookieList(
 		url: URL,
 		fromJs: boolean,
-		sameSiteContext: "strict" | "lax" | "cross-site" = "strict"
+		sameSiteContext: "strict" | "lax" | "cross-site" = "strict",
 	): Cookie[] {
 		const now = _Date.now();
-		const hostname = url.hostname;
+		const hostname = url.hostname.toLowerCase();
 		const pathname = url.pathname;
+		const secureOrigin = isPotentiallyTrustworthy(url);
 		const validCookies: Cookie[] = [];
+		const expiredIds: string[] = [];
 
 		// Walk the hostname's domain suffix chain
 		let key: string | undefined = hostname;
@@ -276,13 +377,13 @@ export class CookieJar implements CookieStore {
 			const bucket = this.byDomain.get(key);
 			if (bucket) {
 				for (const cookie of bucket) {
-					if (cookie.expires !== undefined && cookie.expires < now) continue;
+					if (cookie.expires !== undefined && cookie.expires <= now) {
+						expiredIds.push(canonicalCookieId(cookie));
+						continue;
+					}
 
 					if (cookie.hostOnly && key !== hostname) continue;
-
-					// Scramjet proxies all origins as HTTPS (including those served over HTTP),
-					// so we don't enforce the Secure attribute based on protocol here.
-					// if (cookie.secure && url.protocol !== "https:") continue;
+					if (cookie.secure && !secureOrigin) continue;
 					if (cookie.httpOnly && fromJs) continue;
 					if (!this.pathMatches(pathname, cookie.path!)) continue;
 
@@ -305,19 +406,58 @@ export class CookieJar implements CookieStore {
 			key = dot === -1 ? undefined : key.slice(dot + 1);
 		}
 
+		for (let i = 0; i < expiredIds.length; i++) {
+			this.removeById(expiredIds[i]);
+		}
+
+		// RFC 6265 §5.4: longer paths first, then earlier creation-time first.
+		validCookies.sort((a, b) => {
+			const pathDiff = (b.path?.length ?? 0) - (a.path?.length ?? 0);
+			if (pathDiff !== 0) return pathDiff;
+			return (a.createdAt ?? 0) - (b.createdAt ?? 0);
+		});
+
 		return validCookies;
 	}
 
 	getCookies(
 		url: URL,
 		fromJs: boolean,
-		sameSiteContext: "strict" | "lax" | "cross-site" = "strict"
+		sameSiteContext: "strict" | "lax" | "cross-site" = "strict",
 	): string {
 		return this.getCookieList(url, fromJs, sameSiteContext)
 			.map((cookie) =>
-				cookie.name ? `${cookie.name}=${cookie.value}` : cookie.value
+				cookie.name ? `${cookie.name}=${cookie.value}` : cookie.value,
 			)
 			.join("; ");
+	}
+
+	dumpForOrigin(url: URL, fromJs = true): string {
+		if (url.protocol !== "http:" && url.protocol !== "https:") {
+			return "{}";
+		}
+		const now = _Date.now();
+		const hostname = url.hostname.toLowerCase();
+		const secureOrigin = isPotentiallyTrustworthy(url);
+		const scoped: Record<string, Cookie> = {};
+
+		let key: string | undefined = hostname;
+		while (key !== undefined) {
+			const bucket = this.byDomain.get(key);
+			if (bucket) {
+				for (const cookie of bucket) {
+					if (cookie.expires !== undefined && cookie.expires <= now) continue;
+					if (cookie.hostOnly && key !== hostname) continue;
+					if (cookie.httpOnly && fromJs) continue;
+					if (cookie.secure && !secureOrigin) continue;
+					scoped[canonicalCookieId(cookie)] = cookie;
+				}
+			}
+			const dot = key.indexOf(".");
+			key = dot === -1 ? undefined : key.slice(dot + 1);
+		}
+
+		return JSON_stringify(scoped);
 	}
 
 	load(cookies: string | Record<string, Cookie>) {
@@ -330,12 +470,27 @@ export class CookieJar implements CookieStore {
 		this.byDomain.clear();
 		const ids = Object_keys(parsed);
 		for (let i = 0; i < ids.length; i++) {
-			const id = ids[i];
-			const c = parsed[id];
+			const raw = parsed[ids[i]];
+			if (!raw || typeof raw !== "object") continue;
+			const c: Cookie = { ...raw };
 			if (typeof c.expires === "string") {
 				const t = _Date.parse(c.expires as unknown as string);
 				c.expires = Number_isFinite(t) ? t : undefined;
 			}
+			const rawDomain = (c.domain ?? "").toLowerCase();
+			c.domain = rawDomain.startsWith(".") ? rawDomain : "." + rawDomain;
+			c.hostOnly = !!c.hostOnly;
+			if (!c.path || !c.path.startsWith("/")) c.path = "/";
+			if (typeof c.createdAt === "number" && Number_isFinite(c.createdAt)) {
+				if (c.createdAt >= this.nextOrder) {
+					this.nextOrder = c.createdAt + 1;
+				}
+			} else {
+				c.createdAt = this.nextOrder++;
+			}
+			const id = canonicalCookieId(c);
+			const prev = this.cookies[id];
+			if (prev) this.unindexCookie(prev);
 			this.cookies[id] = c;
 			this.indexCookie(c);
 		}

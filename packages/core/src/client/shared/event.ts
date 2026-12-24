@@ -316,6 +316,14 @@ export default function (client: ScramjetClient, self: Self) {
 		}
 
 		if (event && event.isTrusted) {
+			// Suppress browser-dispatched CookieChangeEvent on CookieStore so
+			// real proxy-origin cookie mutations never leak to proxied pages.
+			if (
+				typeof self.CookieChangeEvent === "function" &&
+				client.box.instanceof(event, "CookieChangeEvent")
+			) {
+				return DROP;
+			}
 			// we only need to handle events dispatched from the browser
 			const type = event.type;
 			if (!Object_hasOwn(handlers, type)) return event;
@@ -643,6 +651,7 @@ export default function (client: ScramjetClient, self: Self) {
 		"HashChangeEvent",
 		// and the ones scramjet dispatches through `client.dispatchEvent`
 		"CloseEvent",
+		"CookieChangeEvent",
 	];
 
 	// every one of these only looks the receiver up, in maps keyed by

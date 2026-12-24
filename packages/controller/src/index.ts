@@ -10,8 +10,11 @@ import {
 import { deepmerge } from "@fastify/deepmerge";
 import {
 	CookieJar,
+	cookieDomainMatches,
 	type CookieStore,
 	defaultConfig as scramjetDefaultConfig,
+	isSchemefulSameSite,
+	parseSetCookie,
 	providers,
 	rewriteInjectedJs,
 	type URLMeta,
@@ -32,7 +35,6 @@ import {
 	identityName,
 	wasmNamespace,
 	messageFields,
-	registrableDomain,
 } from "@mercuryworkshop/scramjet";
 import { CONTROLLERFRAME } from "./symbols";
 import {
@@ -223,7 +225,7 @@ function openCookieDatabase(): Promise<IDBDatabase> {
 		return cookieDbPromise;
 	}
 
-	cookieDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+	const promise = new Promise<IDBDatabase>((resolve, reject) => {
 		const request = indexedDB.open(COOKIE_DB_NAME, 1);
 		request.onupgradeneeded = () => {
 			const db = request.result;
@@ -231,12 +233,27 @@ function openCookieDatabase(): Promise<IDBDatabase> {
 				db.createObjectStore(COOKIE_STORE_NAME);
 			}
 		};
-		request.onsuccess = () => resolve(request.result);
+		request.onsuccess = () => {
+			const db = request.result;
+			db.onclose = () => {
+				if (cookieDbPromise === promise) cookieDbPromise = null;
+			};
+			db.onversionchange = () => {
+				if (cookieDbPromise === promise) cookieDbPromise = null;
+				db.close();
+			};
+			resolve(db);
+		};
 		request.onerror = () =>
 			reject(request.error ?? new Error("Failed to open cookie database"));
 	});
 
-	return cookieDbPromise;
+	cookieDbPromise = promise;
+	promise.catch(() => {
+		if (cookieDbPromise === promise) cookieDbPromise = null;
+	});
+
+	return promise;
 }
 
 async function readCookieState(
@@ -255,11 +272,17 @@ async function readCookieState(
 	}
 }
 
+type CookiePersistDelta = {
+	clear?: boolean;
+	entries?: Array<{ url: string; cookie: string; fromJs: boolean }>;
+};
+
 async function writeCookieState(
 	storagePartitionKey: string,
-	cookies: string,
+	fallbackDump: string,
 	currentUpdatedAt: number,
-): Promise<number> {
+	delta?: CookiePersistDelta,
+): Promise<{ updatedAt: number; cookies?: string }> {
 	try {
 		const db = await openCookieDatabase();
 		const transaction = db.transaction(COOKIE_STORE_NAME, "readwrite");
@@ -267,6 +290,24 @@ async function writeCookieState(
 		const existing = parsePersistedCookieState(
 			await requestToPromise(store.get(storagePartitionKey)),
 		);
+		let nextCookies = fallbackDump;
+		if (delta && existing && existing.updatedAt > currentUpdatedAt) {
+			// Another tab persisted newer state (including possible logouts/deletions);
+			// replay only this write's delta onto the persisted state inside the same
+			// transaction so concurrent deletions are never resurrected.
+			const replayJar = new CookieJar();
+			if (!delta.clear) {
+				replayJar.load(existing.cookies);
+			}
+			for (const item of delta.entries ?? []) {
+				try {
+					replayJar.setCookies(item.cookie, new URL(item.url), item.fromJs);
+				} catch {
+					// ignore malformed entry
+				}
+			}
+			nextCookies = replayJar.dump();
+		}
 		const updatedAt = Math.max(
 			Date.now(),
 			currentUpdatedAt + 1,
@@ -274,14 +315,14 @@ async function writeCookieState(
 		);
 		const state: PersistedCookieState = {
 			updatedAt,
-			cookies,
+			cookies: nextCookies,
 		};
 		store.put(state, storagePartitionKey);
 		await transactionToPromise(transaction);
-		return updatedAt;
+		return { updatedAt, cookies: nextCookies };
 	} catch (error) {
 		console.error("Failed to persist controller cookies:", error);
-		return currentUpdatedAt;
+		return { updatedAt: currentUpdatedAt };
 	}
 }
 
@@ -303,12 +344,87 @@ type TransportChannel = {
 	port: MessagePort;
 	rpc: RpcHelper<TransportToController, ControllerToTransport>;
 	isWorker: boolean;
+	/** Logical site URL (http/https) this channel belongs to for cookie scoping. */
+	originUrl?: string;
 	children: Set<string>;
 	/** cleared while the page is hidden or gone */
 	receivesCookies: boolean;
 	/** set when the page misses a deadline: it gets no updates until it answers, then a snapshot */
 	behind: boolean;
 };
+
+function defaultCookiePath(url: URL): string {
+	const pathname = url.pathname;
+	if (!pathname || !pathname.startsWith("/")) return "/";
+	const lastSlash = pathname.lastIndexOf("/");
+	if (lastSlash <= 0) return "/";
+	return pathname.slice(0, lastSlash);
+}
+
+function parseHttpOriginUrl(raw: string | undefined): URL | null {
+	if (!raw) return null;
+	try {
+		const parsed = new URL(raw);
+		return parsed.protocol === "http:" || parsed.protocol === "https:"
+			? parsed
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+function filterCookieEntriesForChannel(
+	entries: SerializedCookieSyncEntry[],
+	channelHost: string,
+	fromJs: boolean,
+): SerializedCookieSyncEntry[] {
+	const out: SerializedCookieSyncEntry[] = [];
+	for (const entry of entries) {
+		if (typeof entry?.url !== "string" || typeof entry.cookie !== "string") {
+			continue;
+		}
+		let entryUrl: URL;
+		try {
+			entryUrl = new URL(entry.url);
+		} catch {
+			continue;
+		}
+		const entryHost = entryUrl.hostname.toLowerCase();
+		const parsedList = parseSetCookie(entry.cookie);
+		if (parsedList.length === 0) continue;
+
+		for (const parsed of parsedList) {
+			const rawDomain = parsed.domain?.trim().toLowerCase();
+			const strippedDomain = rawDomain
+				? rawDomain.startsWith(".")
+					? rawDomain.slice(1)
+					: rawDomain
+				: undefined;
+			const matchesChannel = strippedDomain
+				? cookieDomainMatches(channelHost, strippedDomain)
+				: channelHost === entryHost;
+			if (!matchesChannel) continue;
+
+			if (parsed.httpOnly) {
+				if (fromJs) continue;
+				// Never leak HttpOnly cookie values into page mirrors; send a
+				// synthetic deletion so any shadowed readable cookie is evicted.
+				const path =
+					parsed.path && parsed.path.startsWith("/")
+						? parsed.path
+						: defaultCookiePath(entryUrl);
+				const delCookie =
+					`${parsed.name}=; Path=${path}` +
+					(strippedDomain ? `; Domain=${strippedDomain}` : "") +
+					"; Max-Age=0";
+				out.push({ url: entry.url, cookie: delCookie });
+			} else {
+				out.push(entry);
+			}
+		}
+	}
+	return out;
+}
 
 const deepMerge = deepmerge();
 
@@ -371,6 +487,7 @@ export class Controller {
 	transport: ProxyTransport;
 	private cookieUpdatedAt = 0;
 	private cookieSyncPromise: Promise<void> | null = null;
+	private cookieWriteChain: Promise<void> = Promise.resolve();
 	private cookieSyncDirty = true;
 	private cookieSyncChannel: BroadcastChannel;
 
@@ -540,6 +657,7 @@ export class Controller {
 		port: MessagePort,
 		isWorker: boolean,
 		channelId?: string,
+		originUrl?: string,
 	): TransportChannel | null {
 		if (this.closed || this.closing) {
 			try {
@@ -553,6 +671,7 @@ export class Controller {
 			id: channelId,
 			port,
 			isWorker,
+			originUrl,
 			children: new Set<string>(),
 			receivesCookies: true,
 			behind: false,
@@ -566,40 +685,45 @@ export class Controller {
 		channel.rpc = serveRemoteTransport(port, {
 			transport: () => this.transport,
 			resolveProxy: (url) => this.init.resolveProxy?.(url),
-			onConnect: isWorker
-				? async ({ url, requestHeaders }) => {
-						// Dedicated workers start with an empty jar until the first port
-						// snapshot arrives; populate Cookie from the controller's authoritative
-						// jar for synchronous startup WebSockets when absent.
-						const hasCookie = requestHeaders.some(
-							([k]) => k.toLowerCase() === "cookie",
-						);
-						if (hasCookie) return requestHeaders;
-						await this.loadSavedCookies().catch(() => {});
-						const originHeader =
-							requestHeaders.find(([k]) => k.toLowerCase() === "origin")?.[1] ??
-							"null";
-						let sameSite = false;
-						if (originHeader && originHeader !== "null") {
-							try {
-								sameSite =
-									registrableDomain(new URL(originHeader).hostname) ===
-									registrableDomain(url.hostname);
-							} catch {
-								sameSite = false;
-							}
-						}
-						const cookies = this.cookieJar.getCookies(
-							url,
-							false,
-							sameSite ? "strict" : "cross-site",
-						);
-						if (!cookies) return requestHeaders;
-						return [...requestHeaders, ["Cookie", cookies]];
+			onConnect: async ({ url, requestHeaders }) => {
+				// Pages and workers never hold HttpOnly cookies in their local mirrors;
+				// always compute the authoritative Cookie header on the controller after
+				// awaiting any pending cookie writes.
+				await this.cookieWriteChain.catch(() => {});
+				await this.loadSavedCookies().catch(() => {});
+				const withoutCookie = requestHeaders.filter(
+					([k]) => k.toLowerCase() !== "cookie",
+				);
+				const originHeader =
+					withoutCookie.find(([k]) => k.toLowerCase() === "origin")?.[1] ??
+					"null";
+				let sameSite = false;
+				if (originHeader && originHeader !== "null") {
+					try {
+						sameSite = isSchemefulSameSite(new URL(originHeader), url);
+					} catch {
+						sameSite = false;
 					}
-				: undefined,
-			linkWorkerTransport: async ({ port: workerPort, channelId: childId }) => {
-				const child = this.attachTransportPort(workerPort, true, childId);
+				}
+				const cookies = this.cookieJar.getCookies(
+					url,
+					false,
+					sameSite ? "strict" : "cross-site",
+				);
+				if (!cookies) return withoutCookie;
+				return [...withoutCookie, ["Cookie", cookies]];
+			},
+			linkWorkerTransport: async ({
+				port: workerPort,
+				channelId: childId,
+				originUrl: workerOriginUrl,
+			}) => {
+				const child = this.attachTransportPort(
+					workerPort,
+					true,
+					childId,
+					workerOriginUrl ?? channel.originUrl,
+				);
 				if (child && childId) {
 					channel.children.add(childId);
 				}
@@ -654,19 +778,37 @@ export class Controller {
 				);
 				return [result, []];
 			},
-			sendSetCookie: async ({ cookies, options }) => {
-				await this.loadSavedCookies(true);
-				if (options?.clear) {
-					await this.cookieJar.clear();
-				}
-				await this.applyCookieSyncEntries(cookies);
-				await this.persistCookies();
-				await this.propagateCookieSync(cookies, options);
+			sendSetCookie: async ({ cookies }) => {
+				const run = this.cookieWriteChain.then(async () => {
+					await this.loadSavedCookies(true);
+					// Guest RPC may never clear the shared jar and may only write
+					// cookies for its own registered origin.
+					const channelOrigin = parseHttpOriginUrl(channel.originUrl)?.origin;
+					const accepted = await this.applyCookieSyncEntries(
+						cookies,
+						channelOrigin,
+					);
+					if (accepted.length === 0) return;
+					await this.persistCookies({
+						entries: accepted.map((e) => ({
+							url: e.url,
+							cookie: e.cookie,
+							fromJs: true,
+						})),
+					});
+					await this.propagateCookieSync(accepted, {}, true);
+				});
+				this.cookieWriteChain = run.catch(() => {});
+				await run;
 			},
-			setCookieReceiver: async ({ active }) => {
+			setCookieReceiver: async ({ active, originUrl: nextOriginUrl }) => {
 				channel.receivesCookies = active;
 				channel.behind = false;
-				// a page shown again missed every update while it was hidden
+				if (nextOriginUrl !== undefined) {
+					channel.originUrl = nextOriginUrl;
+				}
+				// a page shown again (or newly registered with its origin) receives
+				// an origin-scoped snapshot
 				if (active) this.sendCookieSnapshot(channel);
 			},
 		});
@@ -674,9 +816,12 @@ export class Controller {
 		if (channelId) {
 			this.workerChannelsById.set(channelId, channel);
 		}
-		// serving the port has already said ready, so every cookie the page
-		// writes is applied after this snapshot, and the page keeps it
-		this.sendCookieSnapshot(channel);
+		// Only push an initial snapshot once the channel's logical origin is known;
+		// pages start with their origin-scoped snapshot baked in HTML and call
+		// setCookieReceiver(true, originUrl) immediately upon boot.
+		if (channel.originUrl) {
+			this.sendCookieSnapshot(channel);
+		}
 		return channel;
 	}
 
@@ -879,39 +1024,64 @@ export class Controller {
 		);
 	}
 
-	// TODO: should this be a method on the cookie jar?
 	private async applyCookieSyncEntries(
 		cookies: SerializedCookieSyncEntry[] | undefined,
-	) {
+		allowedOrigin?: string,
+	): Promise<SerializedCookieSyncEntry[]> {
 		if (!Array.isArray(cookies)) {
-			return;
+			return [];
 		}
 
+		const accepted: SerializedCookieSyncEntry[] = [];
 		for (const entry of cookies) {
 			if (typeof entry?.url !== "string" || typeof entry.cookie !== "string") {
 				continue;
 			}
 
+			const parsedUrl = parseHttpOriginUrl(entry.url);
+			if (!parsedUrl) continue;
+			if (allowedOrigin !== undefined && parsedUrl.origin !== allowedOrigin) {
+				continue;
+			}
+
 			// a page's write is `document.cookie`'s, which cannot set HttpOnly
-			await this.cookieJar.setCookies(entry.cookie, new URL(entry.url), true);
+			const applied = await this.cookieJar.setCookies(
+				entry.cookie,
+				parsedUrl,
+				true,
+			);
+			if (applied !== false) {
+				accepted.push(entry);
+			}
 		}
+		return accepted;
 	}
 
 	/**
 	 * Hands every connected page the cookies a response or another page set,
-	 * each over its own port and in order, and waits until each has applied
-	 * them or missed its deadline
+	 * scoped to each page's origin and with HttpOnly values never sent across
+	 * the boundary, each over its own port and in order, and waits until each
+	 * has applied them or missed its deadline.
 	 */
 	async propagateCookieSync(
 		cookies: SerializedCookieSyncEntry[],
 		options: CookieSyncOptions = {},
+		fromJs = false,
 	): Promise<void> {
-		const update: CookieSyncUpdate = {
-			cookies,
-			options: options.clear ? { clear: true } : {},
-		};
 		const pageDeliveries: Promise<void>[] = [];
 		for (const channel of this.transportChannels) {
+			const channelUrl = parseHttpOriginUrl(channel.originUrl);
+			if (!channelUrl) continue;
+			const scopedCookies = filterCookieEntriesForChannel(
+				cookies,
+				channelUrl.hostname.toLowerCase(),
+				fromJs,
+			);
+			if (scopedCookies.length === 0 && !options.clear) continue;
+			const update: CookieSyncUpdate = {
+				cookies: scopedCookies,
+				options: options.clear ? { clear: true } : {},
+			};
 			if (channel.isWorker) {
 				// Worker cookie updates are fire-and-forget so a busy or exited worker
 				// never holds up Set-Cookie delivery on the response path
@@ -924,7 +1094,14 @@ export class Controller {
 	}
 
 	private sendCookieSnapshot(channel: TransportChannel): void {
-		void this.deliverCookieSync(channel, { snapshot: this.cookieJar.dump() });
+		const channelUrl = parseHttpOriginUrl(channel.originUrl);
+		const snapshot =
+			typeof this.cookieJar.dumpForOrigin === "function"
+				? channelUrl
+					? this.cookieJar.dumpForOrigin(channelUrl, true)
+					: "{}"
+				: this.cookieJar.dump();
+		void this.deliverCookieSync(channel, { snapshot });
 	}
 
 	/**
@@ -988,17 +1165,21 @@ export class Controller {
 		return this.cookieSyncPromise;
 	}
 
-	async persistCookies(): Promise<void> {
+	async persistCookies(delta?: CookiePersistDelta): Promise<void> {
 		if (!this.cookieJar.ownsPersistence) return;
-		const updatedAt = await writeCookieState(
+		const { updatedAt, cookies } = await writeCookieState(
 			this.storagePartitionKey,
 			this.cookieJar.dump(),
 			this.cookieUpdatedAt,
+			delta,
 		);
 		if (updatedAt <= this.cookieUpdatedAt) {
 			return;
 		}
 
+		if (cookies !== undefined && delta) {
+			this.cookieJar.load(cookies);
+		}
 		this.cookieUpdatedAt = updatedAt;
 		this.cookieSyncDirty = false;
 		this.cookieSyncChannel.postMessage({
@@ -1076,6 +1257,10 @@ function yieldGetInjectScripts(
 					.join(""),
 			);
 		}
+		const scopedCookies =
+			typeof cookieJar.dumpForOrigin === "function"
+				? cookieJar.dumpForOrigin(meta.origin, true)
+				: cookieJar.dump();
 		return [
 			script(config.scramjetPath),
 			script(prefix.href + config.virtualWasmPath),
@@ -1098,7 +1283,7 @@ function yieldGetInjectScripts(
 						config: ${JSON.stringify(config)},
 						sjconfig: ${JSON.stringify(sjconfig)},
 						prefix: new URL("${prefix.href}"),
-						cookies: ${JSON.stringify(cookieJar.dump())},
+						cookies: ${JSON.stringify(scopedCookies)},
 						yieldGetInjectScripts: ${yieldGetInjectScripts.toString()},
 						codecEncode: ${codecEncode.toString()},
 						codecDecode: ${codecDecode.toString()},
@@ -1296,14 +1481,19 @@ export class Frame {
 			context: this.context,
 			transport: controller.transport,
 			async sendSetCookie(cookies, options) {
-				await controller.persistCookies();
-				await controller.propagateCookieSync(
-					cookies.map(({ url, cookie }) => ({
-						url: url.href,
-						cookie,
+				const serialized = cookies.map(({ url, cookie }) => ({
+					url: url.href,
+					cookie,
+				}));
+				await controller.persistCookies({
+					clear: options?.clear,
+					entries: serialized.map((e) => ({
+						url: e.url,
+						cookie: e.cookie,
+						fromJs: false,
 					})),
-					options,
-				);
+				});
+				await controller.propagateCookieSync(serialized, options, false);
 			},
 			async fetchBlobUrl(url, init) {
 				return BareResponse.fromNativeResponse(await fetch(url, init));

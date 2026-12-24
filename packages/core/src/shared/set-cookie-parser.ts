@@ -1,20 +1,27 @@
 // adapted from https://www.npmjs.com/package/set-cookie-parser, licensed MIT
 // we'll be forever in the shadow of node-unblocker or something
-import { Array_isArray, TextEncoder_encode, _Date } from "@/shared/snapshot";
+import {
+	Array_isArray,
+	Number,
+	TextEncoder_encode,
+	_Date,
+} from "@/shared/snapshot";
 
 type ParsedCookie = {
 	name: string;
 	value: string;
 	expires?: Date;
 	maxAge?: number;
+	domain?: string;
+	path?: string;
 	secure?: boolean;
 	httpOnly?: boolean;
 	sameSite?: string;
 	partitioned?: boolean;
-	[key: string]: unknown;
 };
 
 const MAX_COOKIE_PAIR_BYTES = 4096;
+const MAX_AGE_RE = /^-?\d+$/;
 function isNonEmptyString(str: unknown): str is string {
 	return typeof str === "string" && !!str.trim();
 }
@@ -55,13 +62,20 @@ function parseString(setCookieValue: string): ParsedCookie | null {
 
 	for (const part of parts.filter(isNonEmptyString)) {
 		const sides = part.split("=");
-		const key = (sides.shift() || "").trimStart().toLowerCase();
-		const sideValue = sides.join("=");
+		const key = (sides.shift() || "").trim().toLowerCase();
+		const sideValue = sides.join("=").trim();
 
 		if (key === "expires") {
 			cookie.expires = new _Date(sideValue);
 		} else if (key === "max-age") {
-			cookie.maxAge = parseInt(sideValue, 10);
+			// RFC 6265 §5.2.2: Max-Age must be an optional leading '-' followed by digits only.
+			if (MAX_AGE_RE.test(sideValue)) {
+				cookie.maxAge = Number(sideValue);
+			}
+		} else if (key === "domain") {
+			if (sideValue) cookie.domain = sideValue;
+		} else if (key === "path") {
+			cookie.path = sideValue;
 		} else if (key === "secure") {
 			cookie.secure = true;
 		} else if (key === "httponly") {
@@ -70,16 +84,15 @@ function parseString(setCookieValue: string): ParsedCookie | null {
 			cookie.sameSite = sideValue;
 		} else if (key === "partitioned") {
 			cookie.partitioned = true;
-		} else {
-			cookie[key] = sideValue;
 		}
+		// Unknown attributes are ignored per RFC 6265 §5.2 (never assign cookie[key]).
 	}
 
 	return cookie;
 }
 
 function parseNameValuePair(
-	nameValuePairStr: string
+	nameValuePairStr: string,
 ): { name: string; value: string } | null {
 	let name = "";
 	let value = "";

@@ -94,7 +94,9 @@ export type WebTransportStreamMessage =
 	| { type: "stopSending"; code: number; reason: string };
 
 export type TransportToController = {
-	linkWorkerTransport: [{ port: MessagePort; channelId?: string }];
+	linkWorkerTransport: [
+		{ port: MessagePort; channelId?: string; originUrl?: string },
+	];
 	disconnectTransport: [{ channelId?: string } | undefined];
 	request: [
 		{
@@ -118,7 +120,7 @@ export type TransportToController = {
 		},
 	];
 	/** A page that is hidden or gone stops receiving cookie updates, and gets a snapshot when shown */
-	setCookieReceiver: [{ active: boolean }];
+	setCookieReceiver: [{ active: boolean; originUrl?: string }];
 	connect: [
 		{
 			url: string;
@@ -340,8 +342,11 @@ export class RemoteTransport implements ProxyTransport {
 	async linkWorkerTransport(
 		port: MessagePort,
 		channelId?: string,
+		originUrl?: string,
 	): Promise<undefined> {
-		await this.rpc.call("linkWorkerTransport", { port, channelId }, [port]);
+		await this.rpc.call("linkWorkerTransport", { port, channelId, originUrl }, [
+			port,
+		]);
 		return undefined;
 	}
 
@@ -554,8 +559,8 @@ export class RemoteTransport implements ProxyTransport {
 	}
 
 	/** Says whether this page can receive cookie updates; a hidden page must not hold up responses */
-	setCookieReceiver(active: boolean): undefined {
-		this.rpc.call("setCookieReceiver", { active }).catch((error) => {
+	setCookieReceiver(active: boolean, originUrl?: string): undefined {
+		this.rpc.call("setCookieReceiver", { active, originUrl }).catch((error) => {
 			console.error("Scramjet cookie receiver update failed:", error);
 		});
 		return undefined;

@@ -7,6 +7,13 @@ import { TapInstance } from "@/Tap";
 import { HtmlContext } from "@/shared/rewriters/html";
 
 export * from "./cookie";
+export {
+	isLoopbackHost,
+	isPotentiallyTrustworthy,
+	isPublicSuffix,
+	isSchemefulSameSite,
+} from "./domain";
+export { parse as parseSetCookie } from "./set-cookie-parser";
 export * from "./headers";
 export * from "./htmlRules";
 export * from "./mime";
