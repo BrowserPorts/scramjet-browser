@@ -105,7 +105,8 @@ export function openWindowSteps(
 			client.init.hookSubcontext(realwin as Self);
 		}
 		if (realmJsUrl) {
-			const targetClient = getClient(realwin);
+			const targetClient =
+				getClient(realwin) ?? client.box.globals.get(realwin as Self);
 			if (targetClient?.realm && targetClient.originKey === client.originKey) {
 				targetClient.realm.navigateToJavascriptUrl(url);
 			}

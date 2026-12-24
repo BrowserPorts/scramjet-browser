@@ -84,7 +84,7 @@ export default function (client: ScramjetClient) {
 				const credentials: RequestCredentials = super.withCredentials
 					? "include"
 					: "same-origin";
-				const rewritten = client.rewriteUrl(url, { credentials });
+				const rewritten = client.rewriteUrl(url, { mode: "cors", credentials });
 
 				if (arguments.length >= 3 && isAsync === false) {
 					// not a scramjet limitation: Chromium has removed synchronous XHR

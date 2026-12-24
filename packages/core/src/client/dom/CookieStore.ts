@@ -60,10 +60,9 @@ export default function (client: ScramjetClient, self: Self) {
 			// the jar tolerates whatever a Set-Cookie header spelled; this API is
 			// an enum, and its own default matches the jar's
 			sameSite: sameSite === "strict" || sameSite === "none" ? sameSite : "lax",
-			// reported as stored, which is all it is. the jar has no partition key,
-			// so this isolates nothing: a partitioned and an unpartitioned cookie
-			// with the same name, domain and path are one record, and a `delete`
-			// with `partitioned: true` removes the unpartitioned one
+			// reported as stored; partitioned and unpartitioned cookies carry
+			// distinct identities in the jar, though top-level site partition keys
+			// are not yet tracked separately
 			partitioned: !!cookie.partitioned,
 		};
 	};
@@ -221,6 +220,7 @@ export default function (client: ScramjetClient, self: Self) {
 		name: string,
 		domain: string | null,
 		path: string,
+		partitioned: boolean,
 	): CookieListItem | null => {
 		const normPath = path[path.length - 1] === "/" ? path : path + "/";
 		const host = String_toLowerCase(client.url.hostname);
@@ -237,7 +237,8 @@ export default function (client: ScramjetClient, self: Self) {
 			if (
 				item.name === name &&
 				item.domain === normDomain &&
-				item.path === normPath
+				item.path === normPath &&
+				item.partitioned === partitioned
 			) {
 				return item;
 			}
@@ -284,13 +285,23 @@ export default function (client: ScramjetClient, self: Self) {
 		init: WriteInit,
 		cookie: string,
 	): Promise<void> => {
-		const before = findMatchingCookie(init.name, init.domain, init.path);
+		const before = findMatchingCookie(
+			init.name,
+			init.domain,
+			init.path,
+			init.partitioned,
+		);
 		await client.context.cookieJar.setCookies(cookie, client.url, true);
 		// unlike the `document.cookie` setter this awaits the sync: the returned
 		// promise is what a caller sequences a following fetch() behind, so it
 		// has to mean the cookie will actually be on that request
 		await client.init.sendSetCookie([{ url: client.url, cookie }]);
-		const after = findMatchingCookie(init.name, init.domain, init.path);
+		const after = findMatchingCookie(
+			init.name,
+			init.domain,
+			init.path,
+			init.partitioned,
+		);
 		dispatchChange(target, before, after);
 	};
 

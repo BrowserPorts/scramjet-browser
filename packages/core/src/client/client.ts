@@ -4,7 +4,12 @@ import {
 	RawHeaders,
 } from "@mercuryworkshop/proxy-transports";
 import { injectedAttribute } from "@/runtime-identity";
-import { getClient, setClient, setClientLookupSecret } from "@client/clients";
+import {
+	getClient,
+	getClientCrossBundle,
+	setClient,
+	setClientLookupSecret,
+} from "@client/clients";
 import { incumbentFor, interceptDepth } from "@client/shared/incumbency";
 import { IFACE_NAME } from "@client/iface";
 import {
@@ -116,6 +121,8 @@ export type ScramjetClientInit = {
 	initHeaders: RawHeaders;
 	/** document.referrer, for a document the proxy served. */
 	referrer?: string;
+	/** Invoked on the owning wrapper when a reused Window loads a new document. */
+	onDocumentReuse?: (init: { cookies?: string }) => void;
 };
 
 export type ProxyCtx<
@@ -302,7 +309,7 @@ function findBox(global: Window, seen: Window[]): SingletonBox | null {
 	seen[seen.length] = global;
 
 	try {
-		const existing = getClient(global);
+		const existing = getClientCrossBundle(global);
 		if (existing) return existing.box;
 	} catch {}
 
@@ -660,12 +667,13 @@ export class ScramjetClient {
 		public global: GlobalThis,
 		public init: ScramjetClientInit,
 	) {
-		const lookupSecret =
-			(init.context.config as { clientLookupSecret?: string })
-				.clientLookupSecret ?? init.context.prefix.href;
-		setClientLookupSecret(lookupSecret);
+		const cfg = init.context.config as {
+			clientLookupSecret?: string;
+			documentHandoffSecret?: string;
+		};
+		setClientLookupSecret(cfg.clientLookupSecret, cfg.documentHandoffSecret);
 
-		if (getClient(global)) {
+		if (getClientCrossBundle(global)) {
 			dbg.error(
 				"attempted to initialize a scramjet client, but one is already loaded - this is very bad",
 			);
@@ -742,7 +750,7 @@ export class ScramjetClient {
 			this.realm = new RealmSupport(this, eventType);
 		}
 
-		setClient(global, this);
+		setClient(global, this, true);
 		if (iswindow) {
 			setClient(global.document, this);
 		}
@@ -854,7 +862,9 @@ export class ScramjetClient {
 		this.documentReferrer = init.referrer;
 		// A new document brings its own policy and nonce
 		this.context.nonce = init.nonce;
-		if (init.cookies !== undefined) {
+		if (this.init.onDocumentReuse) {
+			this.init.onDocumentReuse({ cookies: init.cookies });
+		} else if (init.cookies !== undefined) {
 			this.context.cookieJar.load(init.cookies);
 		}
 		this.syncCrossOriginIsolated?.();

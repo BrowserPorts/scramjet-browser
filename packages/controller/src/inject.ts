@@ -12,7 +12,8 @@ import { CONTROLLERFRAME } from "./symbols";
 import type { SerializedCookieSyncEntry } from "./types";
 import {
 	CookieJar,
-	getClient,
+	dispatchDocumentHandoff,
+	getClientCrossBundle,
 	realmDocumentEventType,
 	ScramjetClient,
 	setClientLookupSecret,
@@ -67,7 +68,6 @@ const EventTarget_dispatchEvent = EventTarget.prototype.dispatchEvent;
 const Window_opener =
 	Object.getOwnPropertyDescriptor(window, "opener")?.get ??
 	Object.getOwnPropertyDescriptor(Window.prototype, "opener")?.get;
-const wrappersByClient = new WeakMap<ScramjetClient, ExecutionContextWrapper>();
 
 function originOfUrl(url: string | undefined): string | null {
 	if (!url) return null;
@@ -206,27 +206,24 @@ type Init = {
 };
 
 export function load(init: Init) {
-	const lookupSecret =
-		(init.sjconfig as ScramjetConfig & { clientLookupSecret?: string })
-			.clientLookupSecret ?? init.prefix.href;
-	setClientLookupSecret(lookupSecret);
+	const cfg = init.sjconfig as ScramjetConfig & {
+		clientLookupSecret?: string;
+		documentHandoffSecret?: string;
+	};
+	setClientLookupSecret(cfg.clientLookupSecret, cfg.documentHandoffSecret);
 
 	const sync = {
 		initHeaders: init.initHeaders,
 		referrer: init.referrer,
+		cookies: init.cookies,
 		...(init.nonce === undefined ? {} : { nonce: init.nonce }),
 	};
-	const hooked = getClient(globalThis);
-	if (hooked !== undefined) {
-		hooked.syncDocumentInit(sync);
-		wrappersByClient.get(hooked)?.onDocumentInit(init);
+	if (dispatchDocumentHandoff(globalThis, sync)) {
 		return;
 	}
 	if (init.sjconfig.flags.realmExecution) {
-		// The client that hooked this window may belong to another runtime copy that
-		// this bundle cannot reach via its WeakMap, and realm mode writes no symbol
-		// onto window. Dispatch a cancelable document handoff event: a live realm
-		// listener cancels it and syncs the new document's policy and nonce.
+		// Fallback for realm mode when a parent runtime booted with a realm event
+		// type but without a shared document handoff secret.
 		const eventType = init.sjconfig.realm?.eventType;
 		if (typeof eventType === "string" && eventType !== "") {
 			const delivered = !EventTarget_dispatchEvent.call(
@@ -278,7 +275,7 @@ function borrowClient(init: Init): boolean {
 			}
 			if (!next) break;
 			ancestor = next;
-			const lender = getClient(ancestor);
+			const lender = getClientCrossBundle(ancestor);
 			if (!lender) continue;
 			const client = lender.init.hookSubcontext(
 				globalThis as any,
@@ -288,6 +285,7 @@ function borrowClient(init: Init): boolean {
 			client.syncDocumentInit({
 				initHeaders: init.initHeaders,
 				referrer: init.referrer,
+				cookies: init.cookies,
 				...(init.nonce === undefined ? {} : { nonce: init.nonce }),
 			});
 			return true;
@@ -305,6 +303,7 @@ class ExecutionContextWrapper {
 	transport: RemoteTransport;
 	originUrl: string | undefined;
 	private hidden = false;
+	private inheritedFrom: ExecutionContextWrapper | undefined;
 	// contexts inherited from this one run in this realm, so their own page
 	// events stop firing once this page goes
 	private dependents = new Set<ExecutionContextWrapper>();
@@ -348,6 +347,7 @@ class ExecutionContextWrapper {
 		this.cookies = inherited?.cookies ?? new CookieMirror(new CookieJar());
 		this.cookieJar = this.cookies.jar;
 		this.originUrl = inherited?.originUrl;
+		this.inheritedFrom = inherited;
 		if (!inherited) this.cookieJar.load(this.init.cookies);
 
 		this.transport = this.openTransport(inherited);
@@ -387,7 +387,6 @@ class ExecutionContextWrapper {
 		);
 
 		this.injectScramjet();
-		wrappersByClient.set(this.client, this);
 		this.originUrl = this.readLogicalUrl() ?? this.originUrl;
 		this.transport.setCookieReceiver(!this.hidden, this.originUrl);
 	}
@@ -404,17 +403,20 @@ class ExecutionContextWrapper {
 		return undefined;
 	}
 
-	onDocumentInit(init: Init): void {
+	onDocumentInit(cookies?: string): void {
 		const nextUrl = this.readLogicalUrl();
 		const prevOrigin = originOfUrl(this.originUrl);
 		const nextOrigin = originOfUrl(nextUrl);
 		if (prevOrigin !== nextOrigin) {
 			// Reused window navigated to a different origin (e.g. initial
-			// about:blank -> real page): detach from any shared mirror, open a
-			// fresh SW-authenticated transport channel when switching away from
-			// an already-bound origin, and load the new origin's scoped cookies.
+			// about:blank -> real page, or inherited opener origin -> cross-origin
+			// popup): detach from any shared mirror and opener dependent set, open
+			// a fresh SW-authenticated transport channel when switching away from an
+			// already-bound origin, and load the new origin's scoped cookies.
+			this.inheritedFrom?.dependents.delete(this);
+			this.inheritedFrom = undefined;
 			const freshJar = new CookieJar();
-			freshJar.load(init.cookies);
+			if (cookies !== undefined) freshJar.load(cookies);
 			this.cookies = new CookieMirror(freshJar);
 			this.cookieJar = freshJar;
 			this.client.context.cookieJar = freshJar;
@@ -427,9 +429,14 @@ class ExecutionContextWrapper {
 				prevTransport.disconnect();
 			}
 			this.transport.setCookieReceiver(!this.hidden, this.originUrl);
-		} else if (nextUrl && !this.originUrl) {
-			this.originUrl = nextUrl;
-			this.transport.setCookieReceiver(!this.hidden, this.originUrl);
+		} else {
+			if (cookies !== undefined) {
+				this.cookies.apply({ snapshot: cookies });
+			}
+			if (nextUrl && !this.originUrl) {
+				this.originUrl = nextUrl;
+				this.transport.setCookieReceiver(!this.hidden, this.originUrl);
+			}
 		}
 	}
 
@@ -449,7 +456,7 @@ class ExecutionContextWrapper {
 			isTopLevel = false;
 			let currentwin = this.global.window;
 			while (currentwin.parent !== currentwin) {
-				const currentclient = getClient(currentwin);
+				const currentclient = getClientCrossBundle(currentwin);
 				if (!currentclient) {
 					currentwin = currentwin.parent.window;
 					continue;
@@ -510,6 +517,9 @@ class ExecutionContextWrapper {
 			},
 			initHeaders: this.init.initHeaders,
 			referrer: this.init.referrer,
+			onDocumentReuse: ({ cookies }) => {
+				this.onDocumentInit(cookies);
+			},
 		});
 		const frameInitContext = {
 			window: this.global.window,

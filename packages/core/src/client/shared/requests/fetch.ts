@@ -23,6 +23,7 @@ import {
 	String_indexOf,
 	String_startsWith,
 	String_substring,
+	String_toLowerCase,
 	Symbol_iterator,
 	_URL,
 } from "@/shared/snapshot";
@@ -306,17 +307,24 @@ export default function (client: ScramjetClient, self: Self) {
 	 * URL by design, and one handed over from another realm never passed through
 	 * us at all. Fetching either as-is goes straight at the origin and fails.
 	 */
+	const hasNativeRequestBody = !!client.nativeStore.get("Request")?.body;
+
 	const proxyUrlFor = (
+		request: Request,
 		n: Request,
 		overrideCredentials?: RequestCredentials,
 		overrideMode?: RequestMode,
 	): string | null => {
 		const url: string = n.url;
 		const isPrefixed = String_startsWith(url, client.context.prefix.href);
+		const pending = client.box.requestOverrides.get(request);
 		const credentialsChanged =
-			overrideCredentials !== undefined &&
-			overrideCredentials !== n.credentials;
-		const modeChanged = overrideMode !== undefined && overrideMode !== n.mode;
+			(overrideCredentials !== undefined &&
+				overrideCredentials !== n.credentials) ||
+			pending?.credentials !== undefined;
+		const modeChanged =
+			(overrideMode !== undefined && overrideMode !== n.mode) ||
+			pending?.mode !== undefined;
 
 		if (isPrefixed && !credentialsChanged && !modeChanged) return null;
 		const logical = isPrefixed ? client.unrewriteUrl(url) : url;
@@ -330,10 +338,12 @@ export default function (client: ScramjetClient, self: Self) {
 		if (n.bodyUsed) return null;
 
 		const effectiveMode =
-			overrideMode ?? (n.mode === "navigate" ? "cors" : n.mode);
+			overrideMode ??
+			pending?.mode ??
+			(n.mode === "navigate" ? "cors" : n.mode);
 		return client.rewriteUrl(logical, {
 			mode: effectiveMode,
-			credentials: overrideCredentials ?? n.credentials,
+			credentials: overrideCredentials ?? pending?.credentials ?? n.credentials,
 		});
 	};
 
@@ -355,6 +365,8 @@ export default function (client: ScramjetClient, self: Self) {
 			return request;
 		}
 
+		const methodLower = String_toLowerCase(n.method);
+		const isBodylessMethod = methodLower === "get" || methodLower === "head";
 		const init: RequestInit = {
 			method: n.method,
 			headers: n.headers,
@@ -371,12 +383,18 @@ export default function (client: ScramjetClient, self: Self) {
 			signal: n.signal,
 		};
 		// Skip consuming the source body when the caller supplies a replacement
-		// body, and race any inherited body read against the active AbortSignal.
-		if (!hasReplacementBody && n.body !== null) {
+		// body or uses GET/HEAD, feature-detect `Request.prototype.body` for
+		// engines without it, and race any inherited body read against AbortSignal.
+		const mayHaveBody =
+			!hasReplacementBody &&
+			!isBodylessMethod &&
+			(!hasNativeRequestBody || n.body !== null);
+		if (mayHaveBody) {
+			let bodyBlob: Blob;
 			if (effectiveSignal) {
 				const nSig = new client.native.AbortSignal(effectiveSignal);
 				const nTarget = new client.native.EventTarget(effectiveSignal);
-				init.body = await new nativeGlobal.Promise<Blob>((resolve, reject) => {
+				bodyBlob = await new nativeGlobal.Promise<Blob>((resolve, reject) => {
 					const onAbort = () => reject(nSig.reason);
 					if (nSig.aborted) {
 						onAbort();
@@ -395,7 +413,10 @@ export default function (client: ScramjetClient, self: Self) {
 					);
 				});
 			} else {
-				init.body = await n.blob();
+				bodyBlob = await n.blob();
+			}
+			if (hasNativeRequestBody || bodyBlob.size > 0) {
+				init.body = bodyBlob;
 			}
 		}
 
@@ -503,6 +524,7 @@ export default function (client: ScramjetClient, self: Self) {
 					const n = new client.native.Request(input);
 					effectiveMode = (init.mode as string | undefined) ?? n.mode;
 					const url = proxyUrlFor(
+						input,
 						n,
 						init.credentials as RequestCredentials | undefined,
 						init.mode as RequestMode | undefined,
@@ -637,14 +659,19 @@ export default function (client: ScramjetClient, self: Self) {
 				) {
 					const n = new client.native.Request(input);
 					const nextUrl = proxyUrlFor(
+						input,
 						n,
 						init.credentials as RequestCredentials | undefined,
 						init.mode as RequestMode | undefined,
 					);
-					if (
-						nextUrl !== null &&
-						(init.body !== undefined || n.body === null)
-					) {
+					const methodLower = String_toLowerCase(n.method);
+					const isBodylessMethod =
+						methodLower === "get" || methodLower === "head";
+					const canSyncRebuild =
+						init.body !== undefined ||
+						isBodylessMethod ||
+						(hasNativeRequestBody && n.body === null);
+					if (nextUrl !== null && canSyncRebuild) {
 						// Refresh encoded proxy metadata synchronously when no existing
 						// body stream needs async buffering.
 						const merged: RequestInit = {
@@ -662,6 +689,21 @@ export default function (client: ScramjetClient, self: Self) {
 							...init,
 						};
 						return new this(nextUrl, merged);
+					}
+					if (nextUrl !== null) {
+						const prevOverride = client.box.requestOverrides.get(input);
+						const built = new this(input, init);
+						client.box.requestOverrides.set(built, {
+							mode:
+								(init.mode as RequestMode | undefined) ??
+								prevOverride?.mode ??
+								(n.mode === "navigate" ? undefined : n.mode),
+							credentials:
+								(init.credentials as RequestCredentials | undefined) ??
+								prevOverride?.credentials ??
+								n.credentials,
+						});
+						return built;
 					}
 				}
 

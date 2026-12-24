@@ -737,11 +737,19 @@ export class Controller {
 				originUrl: workerOriginUrl,
 				isSharedWorker,
 			}) => {
+				// Only honor a worker-supplied origin URL when it matches the parent
+				// channel's authenticated origin; otherwise inherit the parent origin.
+				const parentOrigin = parseHttpOriginUrl(channel.originUrl)?.origin;
+				const requestedOrigin = parseHttpOriginUrl(workerOriginUrl)?.origin;
+				const effectiveOriginUrl =
+					parentOrigin !== undefined && requestedOrigin === parentOrigin
+						? workerOriginUrl
+						: channel.originUrl;
 				const child = this.attachTransportPort(
 					workerPort,
 					true,
 					isSharedWorker ? undefined : childId,
-					workerOriginUrl ?? channel.originUrl,
+					effectiveOriginUrl,
 				);
 				// Never bind a SharedWorker transport channel as a tab child so
 				// closing one connected tab does not tear down another tab's worker.
@@ -866,11 +874,15 @@ export class Controller {
 			this.scramjetConfig,
 			init.scramjetConfig || {},
 		) as ScramjetConfig;
-		// Per-controller random secret for private cross-bundle client lookup
-		// (never exposed in URLs, headers, DOM attributes, or window properties).
-		(
-			this.scramjetConfig as ScramjetConfig & { clientLookupSecret?: string }
-		).clientLookupSecret ??= makeId();
+		// Per-controller random secrets for private cross-bundle boot lookup and
+		// one-way reused-window document handoff (never exposed in URLs, headers,
+		// DOM attributes, or window properties).
+		const secretConfig = this.scramjetConfig as ScramjetConfig & {
+			clientLookupSecret?: string;
+			documentHandoffSecret?: string;
+		};
+		secretConfig.clientLookupSecret ??= makeId();
+		secretConfig.documentHandoffSecret ??= makeId();
 		// Always mask this controller's own runtime assets from resource timing
 		// and cleaned stack traces, even if an embedder overrides asset paths
 		// without duplicating them into `scramjetConfig.maskedfiles`.

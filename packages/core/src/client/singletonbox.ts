@@ -53,6 +53,11 @@ export class SingletonBox {
 	/** Headers of relayed fetch responses, which must enforce the immutable guard. */
 	immutableHeaders: _WeakSet<Headers> = new _WeakSet();
 	taggedResponses: _WeakSet<Response> = new _WeakSet();
+	/** Pending mode/credentials overrides for Request objects rebuilt with an existing body. */
+	requestOverrides: _WeakMap<
+		Request,
+		{ mode?: RequestMode; credentials?: RequestCredentials }
+	> = new _WeakMap();
 	/** Metadata for responses relayed from a controlled ancestor into an uncontrolled frame. */
 	relayedResponses: _WeakMap<
 		Response,

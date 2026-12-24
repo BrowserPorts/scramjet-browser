@@ -169,7 +169,13 @@ export function cookieDomainMatches(host: string, domain: string): boolean {
 }
 
 function canonicalCookieId(c: Cookie): string {
-	return JSON_stringify([c.hostOnly ? 1 : 0, c.domain, c.path, c.name]);
+	return JSON_stringify([
+		c.hostOnly ? 1 : 0,
+		c.domain,
+		c.path,
+		c.name,
+		c.partitioned ? 1 : 0,
+	]);
 }
 
 export class CookieJar implements CookieStore {

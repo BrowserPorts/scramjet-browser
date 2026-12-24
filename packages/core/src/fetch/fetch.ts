@@ -29,6 +29,7 @@ import { isDocument, isRedirect, normalizeContentType } from "./util";
 import { rewriteBody } from "./body";
 import { Tap } from "@/Tap";
 import {
+	computeFetchMode,
 	computeFetchSite,
 	determineReferrer,
 	resolveFetchInitiatorUrl,
@@ -91,7 +92,14 @@ function applyDocumentPolicy(
 	if (!flagEnabled("realmExecution", handler.context)) return;
 	const header = policyHeaderFor(parsed.destination, policy);
 	if (header === null) return;
-	headers.set("Content-Security-Policy", header);
+	// Preserve a fail-closed `script-src 'none'` policy installed by `body.ts`
+	// for unrewritable XML/SVG documents instead of relaxing it with a nonce.
+	if (
+		headers.get("Content-Security-Policy") !==
+		"script-src 'none'; object-src 'none'"
+	) {
+		headers.set("Content-Security-Policy", header);
+	}
 	// The nonce in the header is this response's own, so no cache may hand it to another visitor,
 	// and a document that holds a realm cannot be restored from the back-forward cache
 	headers.set("Cache-Control", "private, no-store");
@@ -103,7 +111,9 @@ function passesCorsCheck(
 	handler: ScramjetFetchHandler,
 	rawHeaders: RawHeaders,
 ): boolean {
-	if (parsed.fetchMode !== "cors" || isDocument(parsed)) return true;
+	if (request.rawDestination !== "") return true;
+	const mode = computeFetchMode(request, parsed);
+	if (mode !== "cors" && mode !== "same-origin") return true;
 	const initiator = resolveFetchInitiatorUrl(request, parsed, handler);
 	const isCrossOrigin =
 		parsed.opaqueInitiator ||
@@ -111,6 +121,7 @@ function passesCorsCheck(
 		(!!initiator &&
 			(initiator.origin === "null" || initiator.origin !== parsed.url.origin));
 	if (!isCrossOrigin) return true;
+	if (mode === "same-origin") return false;
 
 	const originValue =
 		parsed.redirectTainted ||
@@ -517,6 +528,11 @@ async function handleBlobOrDataUrlFetch(
 		}
 	}
 
+	const headers = ScramjetHeaders.fromRawHeaders(response.rawHeaders);
+	// carried before the normalisation, fail-closed headers and isolation headers
+	// below, so the page reads back what the blob or data URL actually declared
+	attachCarriedHeaders(headers, response.rawHeaders);
+
 	let body: BodyType;
 	const documentPolicy = realmDocumentPolicy(handler, parsed);
 	if (response.body) {
@@ -526,12 +542,9 @@ async function handleBlobOrDataUrlFetch(
 			parsed,
 			response as BareResponse,
 			documentPolicy,
+			headers,
 		);
 	}
-	const headers = ScramjetHeaders.fromRawHeaders(response.rawHeaders);
-	// carried before the normalisation and the isolation headers below, so the
-	// page reads back what the blob or data URL actually declared
-	attachCarriedHeaders(headers, response.rawHeaders);
 
 	// blob urls actually *can* set charsets, so we need to normalize them if it goes down the html path
 	normalizeContentType(parsed, headers);

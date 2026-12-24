@@ -183,8 +183,9 @@ function sniffMarkupKind(bytes: Uint8Array): "html" | "xml" | null {
  */
 function mustFailClosedXml(text: string, realm: boolean): boolean {
 	if (realm) return true;
-	// Restrict internal-subset detection to inside the DOCTYPE declaration itself.
-	if (/<!doctype[^>]*\[/i.test(text)) return true;
+	// Restrict internal-subset detection to inside the DOCTYPE declaration itself,
+	// allowing quoted `>` inside PUBLIC/SYSTEM literals before `[`.
+	if (/<!doctype(?:[^>"'[]|"[^"]*"|'[^']*')*\[/i.test(text)) return true;
 	if (/<\?xml-stylesheet\b/i.test(text)) return true;
 	if (/<\s*[a-zA-Z_][\w.-]*:script\b/i.test(text)) return true;
 	return false;
