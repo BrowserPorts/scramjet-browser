@@ -32,7 +32,7 @@ class ControllerReference {
 		public id: string,
 		port: MessagePort,
 		/** the window client that opened this port, which alone may replace it */
-		public owner: string | null
+		public owner: string | null,
 	) {
 		this.rpc = new RpcHelper<SWbound, Controllerbound>(
 			{
@@ -45,7 +45,7 @@ class ControllerReference {
 			"tabchannel-" + id,
 			(data, transfer) => {
 				port.postMessage(data, transfer);
-			}
+			},
 		);
 		port.onmessage = (e: MessageEvent) => {
 			this.rpc.recieve(e.data);
@@ -110,7 +110,7 @@ async function rememberPrefix(prefix: string) {
 			PREFIX_KEY,
 			new Response(JSON.stringify(knownPrefixes), {
 				headers: { "content-type": "application/json" },
-			})
+			}),
 		);
 	} catch (e) {
 		console.error("failed to store controller prefix", e);
@@ -190,7 +190,7 @@ function tabIdFromPath(pathname: string): string | null {
 }
 
 async function findTabForPath(
-	pathname: string
+	pathname: string,
 ): Promise<ControllerReference | undefined> {
 	const tab = tabs.find((tab) => pathname.startsWith(tab.prefix));
 	if (tab) return tab;
@@ -257,7 +257,14 @@ export async function route(event: FetchEvent): Promise<Response> {
 		if (!tab) {
 			return new Response(
 				"Proxy controller for this page is gone; reload the proxy page.",
-				{ status: 503, headers: { "content-type": "text/plain" } }
+				{
+					status: 503,
+					headers: {
+						"content-type": "text/plain",
+						"cross-origin-embedder-policy": "require-corp",
+						"cross-origin-resource-policy": "same-origin",
+					},
+				},
 			);
 		}
 		const client = await clients.get(event.clientId);
@@ -313,7 +320,7 @@ export async function route(event: FetchEvent): Promise<Response> {
 			requestBody instanceof ReadableStream ||
 				requestBody instanceof ArrayBuffer
 				? [requestBody]
-				: undefined
+				: undefined,
 		);
 
 		return new Response(response.body, {

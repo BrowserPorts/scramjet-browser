@@ -305,7 +305,29 @@ export function rewriteUrl(
 	} else if (context.codec) {
 		return rewriteUrlWithCodec(url, context.codec, context, meta);
 	} else if (String_startsWith(url, "blob:")) {
-		return context.prefix.href + url;
+		// Strip any page-written query string so a page cannot smuggle Scramjet
+		// internal query parameters (e.g. `$dest=document`) through a blob: URL.
+		const [withoutFragment, fragment] = splitFragment(url);
+		const qIdx = String_indexOf(withoutFragment, "?");
+		const cleanBlob =
+			qIdx === -1
+				? withoutFragment
+				: String_substring(withoutFragment, 0, qIdx);
+		const paramsInit = new _URLSearchParams();
+		if (options?.isModule) paramsInit.set(QP.isModule, "module");
+		if (options?.topFrame) paramsInit.set(QP.topFrame, options.topFrame);
+		if (options?.parentFrame)
+			paramsInit.set(QP.parentFrame, options.parentFrame);
+		if (options?.isIframe) paramsInit.set(QP.isIframe, options.isIframe);
+		if (options?.mode) paramsInit.set(QP.mode, options.mode);
+		if (options?.credentials)
+			paramsInit.set(QP.credentials, options.credentials);
+		if (options?.destination)
+			paramsInit.set(QP.destination, options.destination);
+		const paramString = paramsInit.toString()
+			? "?" + paramsInit.toString()
+			: "";
+		return context.prefix.href + cleanBlob + paramString + (fragment ?? "");
 	} else if (String_startsWith(url, "data:")) {
 		return rewriteDataUrl(url, context, meta);
 	} else if (
@@ -456,7 +478,15 @@ export function unrewriteUrl(url: string | URL, context: ScramjetContext) {
 		// realistically this shouldn't happen
 		return url;
 	} else if (String_startsWith(url, context.prefix.href + "blob:")) {
-		return url.substring(context.prefix.href.length);
+		const raw = url.substring(context.prefix.href.length);
+		// Strip proxy query params (e.g. `?$dest=worker`, `?$module=module`) while
+		// preserving any `#fragment`, so `self.location.href` inside a blob worker
+		// or iframe sees the clean original `blob:` URL.
+		const [withoutFragment, fragment] = splitFragment(raw);
+		const q = String_indexOf(withoutFragment, "?");
+		const clean =
+			q === -1 ? withoutFragment : String_slice(withoutFragment, 0, q);
+		return clean + (fragment ?? "");
 	} else if (String_startsWith(url, context.prefix.href + "data:")) {
 		return url.substring(context.prefix.href.length);
 	} else if (

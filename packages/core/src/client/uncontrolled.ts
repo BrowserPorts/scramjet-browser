@@ -67,7 +67,10 @@ const RELAY_ATTRS = ["src", "href", "poster"];
 
 const activeGenerations = new _WeakMap<Element, _Map<string, number>>();
 const activeBlobUrls = new _WeakMap<Element, _Map<string, string>>();
+const completedBlobUrls = new _WeakMap<Element, _Map<string, string>>();
 const clientTrackedBlobs = new _WeakMap<ScramjetClient, _Set<string>>();
+const observedDocuments = new _WeakMap<Document, MutationObserver>();
+const pagehideClients = new _WeakMap<ScramjetClient, true>();
 const pendingConnected = new _WeakMap<
 	Element,
 	_Map<string, { rawValue: string; spec: SubresourceSpec }>
@@ -273,6 +276,12 @@ function recordBlob(element: Element, attr: string, blobUrl: string) {
 		activeBlobUrls.set(element, map);
 	}
 	map.set(attr, blobUrl);
+	let done = completedBlobUrls.get(element);
+	if (!done) {
+		done = new _Map<string, string>();
+		completedBlobUrls.set(element, done);
+	}
+	done.set(attr, blobUrl);
 }
 
 function dispatchNativeErrorEvent(
@@ -618,6 +627,8 @@ export function maybeRelaySubresourceAttribute(
 
 	const isConnected = new client.native.Node(element).isConnected;
 	if (spec.needsConnection && !isConnected) {
+		// Ensure an observer is attached even if the document lost SW control after client.hook()
+		observeUncontrolledDocument(client, client.global as Self);
 		setPending(element, attr, rawValue, spec);
 
 		return true;
@@ -681,17 +692,26 @@ export function activateSubresourcesInSubtree(
 		// `htmlRules`, or clones carrying a stale `blob:` URL not owned by `el`.
 		for (let i = 0; i < RELAY_ATTRS.length; i++) {
 			const attr = RELAY_ATTRS[i];
+			const spec = subresourceSpecFor(client, el, attr);
+			if (!spec) continue;
 			const live = client.attributes.raw.get(el, attr);
 			const ownedBlob = activeBlobUrls.get(el)?.get(attr);
+			// Only scripts execute once and stay inert after load; stylesheets and
+			// media elements still need re-fetching if reattached after revocation.
+			const completedBlob =
+				spec.tag === "script"
+					? completedBlobUrls.get(el)?.get(attr)
+					: undefined;
 			const isStaleClonedBlob =
-				live !== null && String_startsWith(live, "blob:") && live !== ownedBlob;
+				live !== null &&
+				String_startsWith(live, "blob:") &&
+				live !== ownedBlob &&
+				live !== completedBlob;
 
 			if (live !== null && !isStaleClonedBlob) continue;
 			const mirrored = client.attributes.raw.get(el, mirrorAttributeName(attr));
 			if (mirrored === null || String_trim(mirrored) === "") continue;
 			if (!isStaleClonedBlob && currentGeneration(el, attr) > 0) continue;
-			const spec = subresourceSpecFor(client, el, attr);
-			if (!spec) continue;
 			if (isStaleClonedBlob) {
 				client.attributes.raw.remove(el, attr);
 			}
@@ -799,10 +819,34 @@ function cleanupDisconnectedSubtree(client: ScramjetClient, root: Node): void {
 }
 
 /**
+ * Resets uncontrolled-document relay state after `document.open()` replaces the
+ * document's contents and clears its window event listeners.
+ */
+export function resetUncontrolledDocument(
+	client: ScramjetClient,
+	doc: Document,
+): void {
+	documentScriptQueues.delete(doc);
+	const prev = observedDocuments.get(doc);
+	if (prev) {
+		try {
+			prev.disconnect();
+		} catch {
+			// ignore
+		}
+		observedDocuments.delete(doc);
+	}
+	pagehideClients.delete(client);
+	if (!client.isControlled) {
+		observeUncontrolledDocument(client, client.global as Self);
+	}
+}
+
+/**
  * Installs a lightweight native observer on an uncontrolled document so
  * subresource elements parsed from `srcdoc` / `document.write` markup are
  * relayed immediately as they enter the DOM, and blob URLs are revoked on
- * disconnect or `pagehide`.
+ * disconnect or `pagehide`. Idempotent per Document.
  */
 export function observeUncontrolledDocument(
 	client: ScramjetClient,
@@ -813,25 +857,29 @@ export function observeUncontrolledDocument(
 
 	const doc = self.document;
 	if (!doc) return;
+	if (observedDocuments.has(doc)) return;
 
 	activateSubresourcesInSubtree(client, doc);
 
-	new client.native.EventTarget(self).addEventListener(
-		"pagehide",
-		(event: PageTransitionEvent) => {
-			if (!event.isTrusted || event.persisted) return;
-			const blobs = clientTrackedBlobs.get(client);
-			if (!blobs || blobs.size === 0) return;
-			const urls: string[] = [];
-			blobs.forEach((u) => {
-				urls[urls.length] = u;
-			});
-			blobs.clear();
-			for (let i = 0; i < urls.length; i++) {
-				revokeBlobUrl(client, urls[i]);
-			}
-		},
-	);
+	if (!pagehideClients.has(client)) {
+		pagehideClients.set(client, true);
+		new client.native.EventTarget(self).addEventListener(
+			"pagehide",
+			(event: PageTransitionEvent) => {
+				if (!event.isTrusted || event.persisted) return;
+				const blobs = clientTrackedBlobs.get(client);
+				if (!blobs || blobs.size === 0) return;
+				const urls: string[] = [];
+				blobs.forEach((u) => {
+					urls[urls.length] = u;
+				});
+				blobs.clear();
+				for (let i = 0; i < urls.length; i++) {
+					revokeBlobUrl(client, urls[i]);
+				}
+			},
+		);
+	}
 
 	const NativeMO = new client.native.window(self).MutationObserver;
 	if (typeof NativeMO !== "function") return;
@@ -850,6 +898,7 @@ export function observeUncontrolledDocument(
 	});
 	try {
 		observer.observe(doc, { childList: true, subtree: true });
+		observedDocuments.set(doc, observer);
 	} catch {
 		// document not observable yet
 	}

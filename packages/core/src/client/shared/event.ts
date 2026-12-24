@@ -268,12 +268,22 @@ export default function (client: ScramjetClient, self: Self) {
 		if (existing) return existing;
 
 		const wrapped = new Proxy(realEvent, {
-			get(target, prop) {
+			get(target, prop, receiver) {
 				// own only: `props` is an object literal, so an `in` test also
 				// answers to `constructor`, `toString` and every other
 				// `Object.prototype` member, and would call them as rewriters
 				if (Object_hasOwn(props, prop)) {
-					return Reflect_apply(props[prop], target, []);
+					// `isTrusted` is a non-configurable own instance accessor, so it
+					// must be answered directly here. All other rewritten properties
+					// (`data`, `origin`, `source`, `key`, `url`, `oldURL`, `newURL`)
+					// live on prototypes wrapped by `acceptStandIns`, so dispatching
+					// through `Reflect_get(target, prop, receiver)` runs any page
+					// prototype getter override first and then lands on `acceptStandIns`.
+					if (prop === "isTrusted") {
+						return Reflect_apply(props[prop], target, []);
+					}
+
+					return Reflect_get(target, prop, receiver);
 				}
 
 				// with the real event as the receiver, so an accessor runs its
@@ -705,17 +715,20 @@ export default function (client: ScramjetClient, self: Self) {
 		for (const key of drain(Object_getOwnPropertyNames(proto))) {
 			if (key === "constructor") continue;
 
-			// not `Event.prototype`'s getters: every event on the page reads
-			// through them - `e.type`, `e.target` - where the rest are read about
-			// once per event of their own type. A layer on them costs every one
-			// of those reads about 100ns, to serve a getter taken off the
-			// prototype and called on a stand-in, which nothing but a test does.
-			// A stand-in read the usual way already runs them on the real event
+			// Accept stand-ins on every getter of the rewritten subtypes, plus the
+			// core Event getters (`target`, `currentTarget`, `srcElement`, `type`)
+			// that page-installed prototype wrappers on `MessageEvent.prototype.data`
+			// commonly invoke via `Reflect.apply(targetGetter, event, [])`.
+			const isCoreEventGetter =
+				key === "target" ||
+				key === "currentTarget" ||
+				key === "srcElement" ||
+				key === "type";
 			acceptStandIns(
 				proto,
 				key,
 				`${iface}.prototype.${key}`,
-				iface !== "Event",
+				iface !== "Event" || isCoreEventGetter,
 			);
 		}
 	}

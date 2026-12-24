@@ -40,6 +40,13 @@ export function flagEnabled(
 ): boolean {
 	return flagValue(flag, context);
 }
+export type WorkerInjectContext = {
+	/** Upstream Cross-Origin-Embedder-Policy value only (never full rawHeaders / Set-Cookie). */
+	coep?: string | null;
+	/** True only when the browser's native destination is a real worker/sharedworker. */
+	includeCookies?: boolean;
+};
+
 export type ScramjetInterface = {
 	codecEncode: (input: string) => string;
 	codecDecode: (input: string) => string;
@@ -60,6 +67,7 @@ export type ScramjetInterface = {
 		isModule: boolean,
 		script: (src: string) => string,
 		transform?: (source: string) => string,
+		workerContext?: WorkerInjectContext,
 	): string;
 };
 

@@ -444,6 +444,11 @@ export class ScramjetClient {
 
 	/** Virtual crossOriginIsolated state for this realm (read across bundles by child frames). */
 	virtualCrossOriginIsolated = false;
+	/**
+	 * Creator's virtualCrossOriginIsolated flag for dedicated workers, extracted from the
+	 * internal 2-char `name` prefix before hooking (never user-forged).
+	 */
+	creatorCoi = false;
 	/** Recomputes virtual crossOriginIsolated when syncDocumentInit replaces initHeaders. */
 	syncCrossOriginIsolated?: () => void;
 
@@ -676,6 +681,20 @@ export class ScramjetClient {
 
 		this.bare = new BareCompatibleClient(init.transport);
 
+		// For dedicated workers, our Worker constructor interceptor always prepends
+		// a 2-character COI prefix ("1:" or "0:") to `name` before the page's own
+		// name. Read it once before hooking so page scripts can never spoof it.
+		if (
+			!iswindow &&
+			"DedicatedWorkerGlobalScope" in global &&
+			typeof (global as unknown as { name?: unknown }).name === "string"
+		) {
+			const rawWorkerName = (global as unknown as { name: string }).name;
+			if (String_startsWith(rawWorkerName, "1:")) {
+				this.creatorCoi = true;
+			}
+		}
+
 		this.serviceWorker = this.global.navigator.serviceWorker;
 
 		if (this.flagEnabled("realmExecution")) {
@@ -780,6 +799,9 @@ export class ScramjetClient {
 		}
 		this.syncCrossOriginIsolated?.();
 		this.realm?.documentReplaced();
+		if (iswindow && !this.isControlled) {
+			observeUncontrolledDocument(this, this.global as Self);
+		}
 	}
 
 	hook() {

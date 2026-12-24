@@ -1,4 +1,4 @@
-import { flagEnabled, ScramjetContext } from "@/shared";
+import { flagEnabled, ScramjetContext, WorkerInjectContext } from "@/shared";
 import { rewriteJs } from "@rewriters/js";
 import { URLMeta } from "@rewriters/url";
 import { Error, TextDecoder_decode } from "@/shared/snapshot";
@@ -11,6 +11,7 @@ export function rewriteWorkers(
 	context: ScramjetContext,
 	meta: URLMeta,
 	isModule: boolean,
+	workerContext?: WorkerInjectContext,
 ) {
 	// The worker's own client would read the same realmExecution flag and skip the
 	// helpers a rewritten worker script calls, and the embedder runs workers in a
@@ -42,6 +43,7 @@ export function rewriteWorkers(
 		isModule,
 		script,
 		(source) => rewriteInjectedJs(source, "worker", context, meta, isModule),
+		workerContext,
 	);
 
 	let rewritten = rewriteJs(js, url, context, meta, isModule);
@@ -49,11 +51,13 @@ export function rewriteWorkers(
 		rewritten = TextDecoder_decode(rewritten);
 	}
 
-	if (flagEnabled("encapsulateWorkers", context)) {
+	if (!isModule && flagEnabled("encapsulateWorkers", context)) {
 		// TODO: check if there's already a sourceURL/sourcemap before appending another?
 		rewritten += `//# sourceURL=${url}`;
 		str += script(b64(rewritten as string));
 	} else {
+		// Module workers already have an isolated scope and must stay at their
+		// HTTP proxy URL so root-relative rewritten `import` specifiers resolve.
 		str += rewritten;
 	}
 	return str;

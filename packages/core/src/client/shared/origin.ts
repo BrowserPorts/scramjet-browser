@@ -68,10 +68,24 @@ function computeVirtualCrossOriginIsolated(
 		return hasIsolatingCoop(client) && hasIsolatingCoep(client);
 	}
 
-	// Worker realm: require explicit upstream COEP so non-COI pages on a COI host cannot mint SAB via workers
-	if (client.initHeaders) return hasIsolatingCoep(client);
+	// Worker realm:
+	// - Dedicated workers require an isolated creator (`client.creatorCoi`, stamped
+	//   via our fixed-length Worker `name` prefix) and never isolate `data:` workers.
+	//   `blob:` workers inherit their creator's policy container; HTTP(S) workers
+	//   also require an isolating upstream COEP header.
+	// - Shared workers are never named with our prefix and depend solely on their
+	//   own HTTP(S) response COEP header.
+	const scheme = client.url.protocol;
+	if (scheme === "data:") return false;
+	if ("DedicatedWorkerGlobalScope" in client.global) {
+		if (!client.creatorCoi) return false;
+		if (scheme === "blob:") return true;
 
-	return false;
+		return hasIsolatingCoep(client);
+	}
+	if (scheme === "blob:") return false;
+
+	return hasIsolatingCoep(client);
 }
 
 export default function (client: ScramjetClient, self: Self) {

@@ -235,19 +235,26 @@ export async function rewriteResponseHeaders(
 	// we handle this ourselves
 	headers.delete("set-cookie");
 
-	if (
-		handler.crossOriginIsolated &&
-		[
-			"document",
-			"iframe",
-			"worker",
-			"sharedworker",
-			"style",
-			"script",
-		].includes(parsed.destination)
-	) {
-		headers.set("Cross-Origin-Embedder-Policy", "require-corp");
-		headers.set("Cross-Origin-Opener-Policy", "same-origin");
+	if (handler.crossOriginIsolated) {
+		headers.set("Cross-Origin-Resource-Policy", "same-origin");
+		if (
+			[
+				"document",
+				"iframe",
+				"frame",
+				"embed",
+				"object",
+				"worker",
+				"sharedworker",
+				"audioworklet",
+				"paintworklet",
+				"style",
+				"script",
+			].includes(parsed.destination)
+		) {
+			headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+			headers.set("Cross-Origin-Opener-Policy", "same-origin");
+		}
 	}
 
 	return headers;

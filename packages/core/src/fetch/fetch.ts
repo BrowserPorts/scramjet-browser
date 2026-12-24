@@ -371,8 +371,11 @@ async function handleBlobOrDataUrlFetch(
 			await handler.fetchDataUrl(parsed.url.href, init),
 		);
 	} else {
+		// Use `parsed.url.href` (already decoded by `unrewriteUrl`) rather than the
+		// raw pathname slice, because the JS rewriter's static `import` rewrites
+		// percent-encode `blob:` specifiers (`blob%3A...`) via `codecEncode`.
 		const blobUrl = unrewriteBlob(
-			request.rawUrl.pathname.substring(handler.context.prefix.pathname.length),
+			parsed.url.href,
 			handler.context,
 			parsed.meta,
 		);
@@ -431,6 +434,7 @@ async function handleBlobOrDataUrlFetch(
 	applyDocumentPolicy(handler, parsed, headers, documentPolicy);
 
 	if (handler.crossOriginIsolated) {
+		headers.set("Cross-Origin-Resource-Policy", "same-origin");
 		headers.set("Cross-Origin-Opener-Policy", "same-origin");
 		headers.set("Cross-Origin-Embedder-Policy", "require-corp");
 	}

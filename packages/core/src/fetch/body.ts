@@ -89,14 +89,22 @@ export async function rewriteBody(
 		case "style":
 			return rewriteCss(await response.text(), handler.context, parsed.meta);
 		case "sharedworker":
-		case "worker":
+		case "worker": {
+			const isRealWorkerDest =
+				request.rawDestination === "worker" ||
+				request.rawDestination === "sharedworker";
 			return rewriteWorkers(
 				new _Uint8Array(await response.arrayBuffer()),
 				response.url,
 				handler.context,
 				parsed.meta,
 				parsed.isModule,
+				{
+					coep: response.headers.get("cross-origin-embedder-policy"),
+					includeCookies: isRealWorkerDest,
+				},
 			);
+		}
 		default:
 			return response.body;
 	}

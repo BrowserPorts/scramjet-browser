@@ -15,6 +15,7 @@ import { openWindowSteps } from "@client/helpers";
 import { isCrossOriginTargetUrl, wrapWindowFor } from "@client/crossorigin";
 import { Arguments, Returns, Type } from "@client/webidl";
 import { rewriteAttributeSelectors } from "@client/selectors";
+import { resetUncontrolledDocument } from "@client/uncontrolled";
 
 export default function (client: ScramjetClient, self: Self) {
 	const nativeGlobal = new client.native.window(self);
@@ -82,6 +83,7 @@ export default function (client: ScramjetClient, self: Self) {
 				// Opening a document erases the listeners that reach the realm, so they are
 				// put back as soon as the browser has erased them.
 				owner.realm?.reinstall();
+				resetUncontrolledDocument(owner, this);
 				return result;
 			}
 
