@@ -192,7 +192,9 @@ function mustFailClosedXml(text: string, realm: boolean): boolean {
 	// the non-namespace-aware XML rewriter compares full tag names and only
 	// rewrites `href` and literal `xlink:href`.
 	if (/<\s*[^\s/>"'=!?][^>\s/]*:[^\s/>]+/.test(text)) return true;
-	if (/\s(?!xlink:)[^\s/>"'=]+:href(?=\s*=)/i.test(text)) return true;
+	if (/\s(?!xlink:href\s*=)[^\s/>"'=]+:[hH][rR][eE][fF](?=\s*=)/.test(text)) {
+		return true;
+	}
 	return false;
 }
 
