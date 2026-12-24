@@ -18,6 +18,7 @@ import {
 } from "@client/attributes";
 import { String } from "@/shared/snapshot";
 import { rewriteAttributeSelectors } from "@client/selectors";
+import { trustedAttributeValue } from "@client/trustedtypes";
 
 export default function (client: ScramjetClient, _self: Self) {
 	const attrs = client.attributes;
@@ -152,7 +153,11 @@ export default function (client: ScramjetClient, _self: Self) {
 					throw invalidName(qualifiedName, "setAttribute");
 				}
 
-				attrs.set(this, attrs.qualify(this, qualifiedName), String(value));
+				const qualified = attrs.qualify(this, qualifiedName);
+				const text = client.realm
+					? String(value)
+					: trustedAttributeValue(client, this, null, qualified, value);
+				attrs.set(this, qualified, text);
 			}
 
 			@Arguments(
@@ -167,12 +172,16 @@ export default function (client: ScramjetClient, _self: Self) {
 				value: string,
 			): void {
 				namespace = nullNamespace(namespace);
-				const text = String(value);
 				if (isInternalAttribute(qualifiedName)) {
 					void super.hasAttributes();
 
 					return;
 				}
+				const local = localPart(qualifiedName);
+				const text =
+					client.realm || !isValidAttributeLocalName(qualifiedName)
+						? String(value)
+						: trustedAttributeValue(client, this, namespace, local, value);
 				const rewrite = attrs.rewriterNS(this, namespace, qualifiedName);
 				if (!rewrite) {
 					super.setAttributeNS(namespace, qualifiedName, text);
@@ -219,7 +228,6 @@ export default function (client: ScramjetClient, _self: Self) {
 				// namespace-less read asks for. that is not necessarily the one just
 				// passed: an existing attribute in the same namespace under another
 				// prefix only has its value changed, and keeps its own name
-				const local = localPart(qualifiedName);
 				const existing = super.getAttributeNodeNS(namespace, local);
 				const name = existing ? attrs.attrName(existing) : qualifiedName;
 				const mirrorName = mirrorAttributeName(name);

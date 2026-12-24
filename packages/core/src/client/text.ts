@@ -41,6 +41,7 @@ import {
 } from "@/shared/mime";
 import { rewriteCss, unrewriteCss } from "@rewriters/css";
 import { rewriteJs } from "@rewriters/js";
+import { isOxcParsePanic, SYNTAX_ERROR_STUB } from "@rewriters/script-text";
 import { rewriteImportMap } from "@rewriters/importmap";
 import { base64Decode, bytesToBase64 } from "@/shared/util";
 import {
@@ -185,15 +186,21 @@ export class TextLayer {
 		if (isScriptType(blockType)) {
 			const module = isModuleScriptType(blockType);
 
-			return (text) =>
-				rewriteJs(
-					text,
-					"(anonymous script element)",
-					client.context,
-					client.meta,
-					module,
-					client,
-				) as string;
+			return (text) => {
+				try {
+					return rewriteJs(
+						text,
+						"(anonymous script element)",
+						client.context,
+						client.meta,
+						module,
+						client,
+					) as string;
+				} catch (err) {
+					if (isOxcParsePanic(err)) return SYNTAX_ERROR_STUB;
+					throw err;
+				}
+			};
 		}
 
 		// an import map's specifiers are URLs the module loader will resolve, so

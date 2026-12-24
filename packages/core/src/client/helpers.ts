@@ -7,8 +7,9 @@ import {
 	String_toLowerCase,
 	_Uint8Array,
 } from "@/shared/snapshot";
+import { isJavascriptUrl } from "@rewriters/javascript-url";
 import { SCRAMJETCLIENT } from "@/symbols";
-import { hasClient } from "./clients";
+import { getClient, hasClient } from "./clients";
 // type-only: `client.ts` imports from here, and a value import would close the
 // cycle at runtime
 import type { ScramjetClient } from "./client";
@@ -72,12 +73,16 @@ export function openWindowSteps(
 	const keyword =
 		typeof target === "string" ? String_toLowerCase(target) : undefined;
 
+	const realmJsUrl =
+		client.realm !== null && typeof url === "string" && isJavascriptUrl(url);
+
 	// `url` defaults to the empty string, which opens about:blank - so an absent
 	// argument and an explicit "" mean the same thing and neither is a URL to
 	// rewrite. Anything else is. Opened in this same window, it is this
 	// document navigating, which a fragment can keep in the document
-	const href =
-		url === undefined || url === ""
+	const href = realmJsUrl
+		? undefined
+		: url === undefined || url === ""
 			? url
 			: client.rewriteUrl(
 					url,
@@ -103,6 +108,12 @@ export function openWindowSteps(
 			(client.realm !== null || !(SCRAMJETCLIENT in realwin))
 		) {
 			client.init.hookSubcontext(realwin as Self);
+		}
+		if (realmJsUrl) {
+			const targetClient = getClient(realwin);
+			if (targetClient?.realm && targetClient.originKey === client.originKey) {
+				targetClient.realm.navigateToJavascriptUrl(url);
+			}
 		}
 	} catch {
 		// cross-origin window

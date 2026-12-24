@@ -12,6 +12,7 @@ import { ScramjetClient } from "@client/index";
 import { Arguments, Returns, Type } from "@client/webidl";
 import { mirroredAttributeName } from "@client/attributes";
 import { clonedSubresources } from "@client/uncontrolled";
+import { nodeClient, trustedString } from "@client/trustedtypes";
 import {
 	Object_hasOwn,
 	String,
@@ -164,9 +165,27 @@ export default function (client: ScramjetClient, _self: Self) {
 				return text.descendantText(this as Node);
 			}
 
-			@Type("DOMString?")
+			@Type("(TrustedScript or DOMString)?")
 			set textContent(value: string | null) {
 				const what = super.nodeType;
+
+				if (what === ELEMENT_NODE && text.kind(this as any) !== null) {
+					const source =
+						value === null
+							? ""
+							: text.kind(this as any) === "script" && !client.realm
+								? trustedString(
+										nodeClient(client, this as any),
+										value,
+										"TrustedScript",
+										"Node textContent",
+									)
+								: String(value);
+					text.setSource(this as any, source);
+
+					return;
+				}
+
 				const replacement = value === null ? "" : String(value);
 
 				if (what === ATTRIBUTE_NODE) {
@@ -179,19 +198,20 @@ export default function (client: ScramjetClient, _self: Self) {
 
 					return;
 				}
-				if (what === ELEMENT_NODE && text.kind(this as any) !== null) {
-					text.setSource(this as any, replacement);
 
-					return;
-				}
-
-				super.textContent = value;
+				super.textContent = value === null ? null : replacement;
 			}
 
 			@Arguments("optional boolean")
 			@Returns("Node")
 			cloneNode(subtree?: boolean): Node {
 				const clone = super.cloneNode(subtree);
+				if (super.nodeType === ATTRIBUTE_NODE) {
+					new client.native.Attr(clone as Attr).value = attrs.visibleValue(
+						this as unknown as Attr,
+					);
+					return clone;
+				}
 				text.cloned(this as Node, clone);
 				clonedSubresources(client, this as Node, clone);
 
@@ -485,10 +505,31 @@ export default function (client: ScramjetClient, _self: Self) {
 			@Returns("Node")
 			importNode<T extends Node>(node: T, subtree?: any): T {
 				const clone = super.importNode(node, subtree);
+				if (new client.native.Node(node).nodeType === ATTRIBUTE_NODE) {
+					new client.native.Attr(clone as unknown as Attr).value =
+						attrs.visibleValue(node as unknown as Attr);
+					return clone;
+				}
 				text.cloned(node, clone);
 				clonedSubresources(client, node, clone);
 
 				return clone;
+			}
+
+			@Arguments("Node")
+			@Returns("Node")
+			adoptNode<T extends Node>(node: T): T {
+				const what = new client.native.Node(node).nodeType;
+				const visibleAttr =
+					what === ATTRIBUTE_NODE
+						? attrs.visibleValue(node as unknown as Attr)
+						: null;
+				const adopted = super.adoptNode(node);
+				if (visibleAttr !== null) {
+					new client.native.Attr(adopted as unknown as Attr).value =
+						visibleAttr;
+				}
+				return adopted;
 			}
 		},
 	);
@@ -717,17 +758,27 @@ export default function (client: ScramjetClient, _self: Self) {
 				return super.innerText;
 			}
 
-			@Type("[LegacyNullToEmptyString] DOMString")
+			@Type("(TrustedScript or [LegacyNullToEmptyString] DOMString)")
 			set innerText(value: string) {
 				void super.title;
 
-				if (text.kind(this) !== null) {
-					text.setSource(this, String(value));
+				const kind = text.kind(this);
+				if (kind !== null) {
+					const source =
+						kind === "script" && !client.realm
+							? trustedString(
+									nodeClient(client, this),
+									value,
+									"TrustedScript",
+									"HTMLElement innerText",
+								)
+							: String(value);
+					text.setSource(this, source);
 
 					return;
 				}
 
-				super.innerText = value;
+				super.innerText = String(value);
 			}
 
 			@Type("[LegacyNullToEmptyString] DOMString")
@@ -792,7 +843,18 @@ export default function (client: ScramjetClient, _self: Self) {
 				set textContent(value: string | null) {
 					void super.type;
 
-					text.setSource(this, value === null ? "" : String(value));
+					const source =
+						value === null
+							? ""
+							: client.realm
+								? String(value)
+								: trustedString(
+										nodeClient(client, this),
+										value,
+										"TrustedScript",
+										"HTMLScriptElement textContent",
+									);
+					text.setSource(this, source);
 				}
 
 				@Type("(TrustedScript or [LegacyNullToEmptyString] DOMString)")
@@ -806,7 +868,15 @@ export default function (client: ScramjetClient, _self: Self) {
 				set innerText(value: string) {
 					void super.type;
 
-					text.setSource(this, String(value));
+					const source = client.realm
+						? String(value)
+						: trustedString(
+								nodeClient(client, this),
+								value,
+								"TrustedScript",
+								"HTMLScriptElement innerText",
+							);
+					text.setSource(this, source);
 				}
 			},
 		);
@@ -815,18 +885,26 @@ export default function (client: ScramjetClient, _self: Self) {
 	// https://html.spec.whatwg.org/multipage/scripting.html#dom-script-text
 	client.Intercept(
 		class extends HTMLScriptElement {
-			@Type("DOMString")
+			@Type("(TrustedScript or DOMString)")
 			get text(): string {
 				void super.type;
 
 				return text.source(this);
 			}
 
-			@Type("DOMString")
+			@Type("(TrustedScript or DOMString)")
 			set text(value: string) {
 				void super.type;
 
-				text.setSource(this, String(value));
+				const source = client.realm
+					? String(value)
+					: trustedString(
+							nodeClient(client, this),
+							value,
+							"TrustedScript",
+							"HTMLScriptElement text",
+						);
+				text.setSource(this, source);
 			}
 		},
 	);

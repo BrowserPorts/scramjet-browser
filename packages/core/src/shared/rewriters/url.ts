@@ -6,7 +6,11 @@ import {
 	JAVASCRIPT_URL_LABEL,
 	REALM_INERT_JAVASCRIPT_URL,
 } from "@rewriters/realm";
-import { scriptTextRewriter } from "@rewriters/script-text";
+import {
+	isOxcParsePanic,
+	scriptTextRewriter,
+	SYNTAX_ERROR_STUB,
+} from "@rewriters/script-text";
 
 import {
 	TextEncoder_encode,
@@ -295,15 +299,20 @@ export function rewriteUrl(
 		const rewriteJs = scriptTextRewriter(context);
 		if (!rewriteJs) return url;
 
-		return (
-			"javascript:" +
-			rewriteJs(
-				String_slice(parserReadableUrl(url), "javascript:".length),
-				JAVASCRIPT_URL_LABEL,
-				context,
-				meta,
-			)
-		);
+		try {
+			return (
+				"javascript:" +
+				rewriteJs(
+					String_slice(parserReadableUrl(url), "javascript:".length),
+					JAVASCRIPT_URL_LABEL,
+					context,
+					meta,
+				)
+			);
+		} catch (err) {
+			if (isOxcParsePanic(err)) return "javascript:" + SYNTAX_ERROR_STUB;
+			throw err;
+		}
 	} else if (context.codec) {
 		return rewriteUrlWithCodec(url, context.codec, context, meta);
 	} else if (String_startsWith(url, "blob:")) {

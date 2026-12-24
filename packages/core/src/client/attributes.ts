@@ -29,10 +29,12 @@
  */
 
 import {
+	injectedAttribute,
 	internalAttributePrefix,
 	internalMirrorAttribute,
 	logicalMirrorAttribute,
 } from "@/runtime-identity";
+import { invalidateCsp } from "@client/csp";
 import type { ScramjetClient } from "@client/index";
 import { htmlRules } from "@/shared/htmlRules";
 import {
@@ -41,6 +43,8 @@ import {
 	isEventHandlerAttribute,
 } from "@rewriters/html";
 import { rewriteJs } from "@rewriters/js";
+import { rewriteRefresh } from "@/shared/refresh";
+import { isOxcParsePanic, SYNTAX_ERROR_STUB } from "@rewriters/script-text";
 import {
 	cancelSubresourceRelay,
 	maybeRelaySubresourceAttribute,
@@ -126,7 +130,10 @@ export function nullNamespace(namespace: string | null): string | null {
 
 /** Whether `qualifiedName` names an attribute of scramjet's own. */
 export function isInternalAttribute(qualifiedName: string): boolean {
-	return String_startsWith(String_toLowerCase(qualifiedName), INTERNAL_PREFIX);
+	const lower = String_toLowerCase(qualifiedName);
+	return (
+		String_startsWith(lower, INTERNAL_PREFIX) || lower === injectedAttribute
+	);
 }
 
 /** The internal name mirroring `qualifiedName`. */
@@ -339,17 +346,23 @@ export class AttributeLayer {
 				? eventHandlerPrelude(client.context, tag, name)
 				: "";
 
-			return (value) =>
-				rewriteJs(
-					value,
-					`(inline ${name} on element)`,
-					client.context,
-					client.meta,
-					false,
-					client,
-					prelude,
-					true,
-				) as string;
+			return (value) => {
+				try {
+					return rewriteJs(
+						value,
+						`(inline ${name} on element)`,
+						client.context,
+						client.meta,
+						false,
+						client,
+						prelude,
+						true,
+					) as string;
+				} catch (err) {
+					if (isOxcParsePanic(err)) return SYNTAX_ERROR_STUB;
+					throw err;
+				}
+			};
 		}
 
 		return null;
@@ -397,8 +410,12 @@ export class AttributeLayer {
 		// page may well set the two in the other order - so the content is
 		// re-rewritten, from the page's own value, whenever that changes
 		if (qualifiedName === "http-equiv" && this.localName(element) === "meta") {
+			invalidateCsp(this.client);
 			const content = this.get(element, "content");
 			if (content !== null) this.set(element, "content", content);
+		}
+		if (qualifiedName === "content" && this.localName(element) === "meta") {
+			invalidateCsp(this.client);
 		}
 
 		// whether a link's integrity is blanked depends on whether it is a fetch
@@ -434,6 +451,40 @@ export class AttributeLayer {
 
 		const rewrite = this.rewriter(element, qualifiedName);
 		if (!rewrite) {
+			// For `<meta http-equiv="content-security-policy|refresh">`, sanitize
+			// existing `content` BEFORE writing live `http-equiv` so a connected
+			// `<meta>` never briefly applies a live browser CSP or unrewritten refresh.
+			if (
+				String_toLowerCase(qualifiedName) === "http-equiv" &&
+				this.localName(element) === "meta"
+			) {
+				const lowerEquiv = String_toLowerCase(value);
+				const existingContent =
+					lowerEquiv === "content-security-policy" || lowerEquiv === "refresh"
+						? this.get(element, "content")
+						: null;
+				if (existingContent !== null) {
+					const mirror = mirrorAttributeName("content");
+					if (!this.raw.has(element, mirror)) {
+						this.raw.set(element, mirror, existingContent);
+					}
+					if (lowerEquiv === "content-security-policy") {
+						this.raw.remove(element, "content");
+					} else {
+						// Rewrite refresh content in-place so attribute order is preserved
+						// while never exposing an unrewritten refresh URL to the browser.
+						this.raw.set(
+							element,
+							"content",
+							rewriteRefresh(
+								existingContent,
+								this.client.context,
+								this.client.meta,
+							),
+						);
+					}
+				}
+			}
 			this.raw.set(element, qualifiedName, value);
 			this.changed(element, qualifiedName, value);
 

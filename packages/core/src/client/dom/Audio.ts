@@ -11,14 +11,14 @@ export default function (client: ScramjetClient, _self: Self) {
 				// element with no source at all. An explicit "" is *given* - it is a
 				// real URL that resolves to the document's own - so it is rewritten
 				// like any other, where a truthiness test read it as absent.
-				if (url !== undefined && !client.isControlled) {
+				if (url !== undefined) {
 					const audio = new this();
 					client.attributes.set(audio, "src", url);
 
 					return audio;
 				}
 
-				return new this(url === undefined ? undefined : client.rewriteUrl(url));
+				return new this();
 			}
 		},
 	);

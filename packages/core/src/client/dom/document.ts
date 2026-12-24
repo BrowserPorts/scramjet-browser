@@ -3,6 +3,7 @@ import { rewriteBlob } from "@rewriters/url";
 import { ScramjetClient } from "@client/index";
 import {
 	Array_join,
+	Reflect_apply,
 	String,
 	String_endsWith,
 	String_startsWith,
@@ -11,6 +12,7 @@ import {
 } from "@/shared/snapshot";
 import { SCRAMJETCLIENT } from "@/symbols";
 import { getClient } from "@client/clients";
+import { trustedString } from "@client/trustedtypes";
 import { openWindowSteps } from "@client/helpers";
 import { isCrossOriginTargetUrl, wrapWindowFor } from "@client/crossorigin";
 import { Arguments, Returns, Type } from "@client/webidl";
@@ -89,9 +91,19 @@ export default function (client: ScramjetClient, self: Self) {
 
 			@Arguments("(TrustedHTML or DOMString)...")
 			@Returns("undefined")
-			write(...text: string[]): void {
-				const first = !client.box.writeRewriters.has(this);
+			write(...text: any[]): void {
 				const owner = ownerOf(this);
+				const joined = client.realm
+					? Array_join(text, "")
+					: text.length === 1
+						? trustedString(owner, text[0], "TrustedHTML", "Document write")
+						: trustedString(
+								owner,
+								Array_join(text, ""),
+								"TrustedHTML",
+								"Document write",
+							);
+				const first = !client.box.writeRewriters.has(this);
 				if (
 					first &&
 					owner.realm &&
@@ -102,15 +114,25 @@ export default function (client: ScramjetClient, self: Self) {
 					super.open();
 					owner.realm.reinstall();
 				}
-				super.write(getDocumentWriter(this).write(Array_join(text, "")));
+				super.write(getDocumentWriter(this).write(joined));
 				owner.realm?.hookFramesUnder(this);
 			}
 
 			@Arguments("(TrustedHTML or DOMString)...")
 			@Returns("undefined")
-			writeln(...text: string[]): void {
-				const first = !client.box.writeRewriters.has(this);
+			writeln(...text: any[]): void {
 				const owner = ownerOf(this);
+				const joined = client.realm
+					? Array_join(text, "")
+					: text.length === 1
+						? trustedString(owner, text[0], "TrustedHTML", "Document writeln")
+						: trustedString(
+								owner,
+								Array_join(text, ""),
+								"TrustedHTML",
+								"Document writeln",
+							);
+				const first = !client.box.writeRewriters.has(this);
 				if (
 					first &&
 					owner.realm &&
@@ -119,7 +141,7 @@ export default function (client: ScramjetClient, self: Self) {
 					super.open();
 					owner.realm.reinstall();
 				}
-				super.write(getDocumentWriter(this).write(Array_join(text, "") + "\n"));
+				super.write(getDocumentWriter(this).write(joined + "\n"));
 				owner.realm?.hookFramesUnder(this);
 			}
 
@@ -183,27 +205,36 @@ export default function (client: ScramjetClient, self: Self) {
 			@Arguments("(TrustedHTML or DOMString)", "optional SetHTMLUnsafeOptions")
 			@Returns("Document")
 			static parseHTMLUnsafe(html: string, options?: object): Document {
-				const rewritten = rewriteHtml(
-					String(html),
-					client.context,
-					client.meta,
-					{
-						loadScripts: false,
-						inline: true,
-						newDocument: true,
-						source: client.url.href,
-						apisource: "Document.parseHTMLUnsafe",
-					},
-				);
+				const source = client.realm
+					? String(html)
+					: trustedString(
+							client,
+							html,
+							"TrustedHTML",
+							"Document parseHTMLUnsafe",
+						);
+				const fallback = client.fallbackBaseUrl();
+				const parseMeta = {
+					...client.meta,
+					origin: client.meta.origin,
+					base: fallback,
+					fallbackBase: fallback,
+				};
+				const rewritten = rewriteHtml(source, client.context, parseMeta, {
+					loadScripts: false,
+					inline: true,
+					newDocument: true,
+					scriptingEnabled: false,
+					source: client.url.href,
+					apisource: "Document.parseHTMLUnsafe",
+				});
 
-				// forwarded rather than dropped: the declaration named one argument
-				// and the body passed one, so a page handing over a sanitizer got
-				// an unsanitized document back and no error to say so. lib.dom
-				// still types this as single-argument, hence the cast - `super.f`
-				// is read and then `.call`ed so the receiver survives it
-				return (
-					super.parseHTMLUnsafe as (h: string, o?: object) => Document
-				).call(this, rewritten, options);
+				// Use Reflect_apply rather than page-writable Function.prototype.call
+				return Reflect_apply(
+					super.parseHTMLUnsafe as (h: string, o?: object) => Document,
+					this,
+					options === undefined ? [rewritten] : [rewritten, options],
+				);
 			}
 		},
 	);
@@ -215,7 +246,7 @@ export default function (client: ScramjetClient, self: Self) {
 	 */
 	const siteUrlFor = (url: string) => {
 		if (String_startsWith(url, client.context.prefix.href)) {
-			return client.url.href;
+			return client.unrewriteUrl(url);
 		}
 
 		// a blob URL never carries the prefix, so the check above cannot see
@@ -233,18 +264,15 @@ export default function (client: ScramjetClient, self: Self) {
 		class extends Document {
 			/**
 			 * https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
-			 *
-			 * `siteOrigin`, not `scopeOrigin`: an opaque origin has no effective
-			 * domain and the getter answers the empty string. `scopeOrigin` would
-			 * have handed over part of the storage bucket key it makes up for such
-			 * a document - `about-opaque://<random>` - which is neither a host nor
-			 * stable across a reload.
 			 */
 			@Type("USVString")
 			get domain(): string {
 				void super.domain;
+				const view = super.defaultView;
+				if (!view) return "";
 
-				const origin = client.siteOrigin;
+				const owner = ownerOf(this);
+				const origin = owner.siteOrigin;
 				if (origin === null || origin === "null") return "";
 
 				return new _URL(origin).hostname;

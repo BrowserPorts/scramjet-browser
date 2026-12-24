@@ -31,9 +31,12 @@ import {
 	String,
 	String_startsWith,
 	_URL,
+	_WeakMap,
 	Reflect_apply,
 	drain,
 } from "@/shared/snapshot";
+
+const svgTargets = new _WeakMap<SVGAnimatedString, Element>();
 
 export default function (client: ScramjetClient, self: Self) {
 	const attrs = client.attributes;
@@ -412,7 +415,15 @@ export default function (client: ScramjetClient, self: Self) {
 			set srcdoc(value: string) {
 				void super.name;
 
-				set(this, "srcdoc", value);
+				const html = client.realm
+					? String(value)
+					: trustedString(
+							nodeClient(client, this),
+							value,
+							"TrustedHTML",
+							"HTMLIFrameElement srcdoc",
+						);
+				set(this, "srcdoc", html);
 			}
 
 			// stripped from the document, so the mirror is the only thing left that
@@ -965,6 +976,20 @@ export default function (client: ScramjetClient, self: Self) {
 
 				set(this, "content", value);
 			}
+
+			@Type("DOMString")
+			get httpEquiv(): string {
+				void super.httpEquiv;
+
+				return reflect(this, "http-equiv");
+			}
+
+			@Type("DOMString")
+			set httpEquiv(value: string) {
+				void super.httpEquiv;
+
+				set(this, "http-equiv", value);
+			}
 		},
 	);
 
@@ -1159,6 +1184,20 @@ export default function (client: ScramjetClient, self: Self) {
 			}
 
 			@Type("USVString")
+			get ping(): string {
+				void super.rel;
+
+				return reflect(this, "ping");
+			}
+
+			@Type("USVString")
+			set ping(value: string) {
+				void super.rel;
+
+				set(this, "ping", value);
+			}
+
+			@Type("USVString")
 			get origin(): string {
 				void super.rel;
 
@@ -1327,6 +1366,20 @@ export default function (client: ScramjetClient, self: Self) {
 				void super.rel;
 
 				set(this, "target", value);
+			}
+
+			@Type("USVString")
+			get ping(): string {
+				void super.rel;
+
+				return reflect(this, "ping");
+			}
+
+			@Type("USVString")
+			set ping(value: string) {
+				void super.rel;
+
+				set(this, "ping", value);
 			}
 
 			@Type("USVString")
@@ -1549,6 +1602,16 @@ export default function (client: ScramjetClient, self: Self) {
 		});
 	}
 
+	client.Trap("SVGAElement.prototype.target", {
+		get(ctx) {
+			const animated = ctx.get() as SVGAnimatedString;
+			// eslint-disable-next-line scramjet-core/no-poisoned-ctx-value
+			if (animated) svgTargets.set(animated, ctx.this);
+
+			return animated;
+		},
+	});
+
 	/**
 	 * The XLink `href` an SVG element's `href` falls back to, under whatever
 	 * prefix it was set with - `p:href` in the XLink namespace is the same
@@ -1579,9 +1642,14 @@ export default function (client: ScramjetClient, self: Self) {
 			@Type("DOMString")
 			get baseVal(): string {
 				const native = super.baseVal;
+				const targetOwner = svgTargets.get(this);
+				if (targetOwner) {
+					const value = attrs.get(targetOwner, "target");
+					return value === null ? "" : value;
+				}
 				const owner = client.box.svgHrefs.get(this);
-				// className and target are SVGAnimatedStrings too, and neither is a
-				// URL - only the ones recorded above are
+				// className is an SVGAnimatedString too, and is neither a URL nor a
+				// frame target - only the ones recorded above are
 				if (!owner) return native;
 
 				const value = svgHref(owner);
@@ -1592,6 +1660,13 @@ export default function (client: ScramjetClient, self: Self) {
 			@Type("DOMString")
 			set baseVal(value: string) {
 				void super.baseVal;
+
+				const targetOwner = svgTargets.get(this);
+				if (targetOwner) {
+					attrs.set(targetOwner, "target", String(value));
+
+					return;
+				}
 
 				const owner = client.box.svgHrefs.get(this);
 				if (!owner) {
@@ -1611,6 +1686,11 @@ export default function (client: ScramjetClient, self: Self) {
 			@Type("DOMString")
 			get animVal(): string {
 				const native = super.animVal;
+				const targetOwner = svgTargets.get(this);
+				if (targetOwner) {
+					const value = attrs.get(targetOwner, "target");
+					return value === null ? "" : value;
+				}
 				const owner = client.box.svgHrefs.get(this);
 				if (!owner) return native;
 

@@ -36,7 +36,6 @@ import {
 	Reflect_has,
 	Reflect_ownKeys,
 	String,
-	Symbol_iterator,
 	_Map,
 	drain,
 } from "@/shared/snapshot";
@@ -125,23 +124,6 @@ export default function (client: ScramjetClient, _self: Self) {
 			// native accessor called with a proxy as its receiver fails its own
 			// brand check. `length` is an accessor
 			get(target, prop) {
-				if (prop === Symbol_iterator || prop === "values") {
-					return function* (this: NamedNodeMap) {
-						const owner = ownerOf(brand(this));
-						if (!owner) {
-							// indexed through the native, not by running the native
-							// iterator: `for...of` over it reads `next` and
-							// @@iterator off prototypes the page can replace.
-							// `length` is read every step, as the live iterator does
-							const native = new client.native.NamedNodeMap(real(this));
-							for (let i = 0; i < native.length; i++) yield native.item(i)!;
-							return;
-						}
-						const nodes = attrs.nodes(owner);
-						for (const node of drain(nodes)) yield node;
-					};
-				}
-
 				const index = indexOf(prop);
 				if (index !== -1) return itemAt(target, index) ?? undefined;
 

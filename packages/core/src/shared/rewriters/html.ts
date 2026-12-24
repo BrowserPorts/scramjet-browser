@@ -23,7 +23,11 @@ import { rewriteCss, unrewriteCss } from "@rewriters/css";
 import { rewriteInjectedJs } from "@rewriters/injected";
 import { rewriteImportMap } from "@rewriters/importmap";
 import type { DocumentPolicy } from "@rewriters/policy";
-import { scriptTextRewriter } from "@rewriters/script-text";
+import {
+	isOxcParsePanic,
+	scriptTextRewriter,
+	SYNTAX_ERROR_STUB,
+} from "@rewriters/script-text";
 import { ScramjetContext } from "@/shared";
 import { htmlRules } from "@/shared/htmlRules";
 import { base64Decode, bytesToBase64 } from "@/shared/util";
@@ -799,15 +803,20 @@ function traverseParsedHtml(
 			const value = attribs[attr];
 			// A handler stub holds no source, so the realm reads it back from here
 			if (mirrors || realm) attribs[internalMirrorAttribute(attr)] = value;
-			attribs[attr] = rewriteJs!(
-				value,
-				`(inline ${attr} on element)`,
-				context,
-				meta,
-				false,
-				true,
-				eventHandlerPrelude(context, node.name, attr),
-			) as string;
+			try {
+				attribs[attr] = rewriteJs!(
+					value,
+					`(inline ${attr} on element)`,
+					context,
+					meta,
+					false,
+					true,
+					eventHandlerPrelude(context, node.name, attr),
+				) as string;
+			} catch (err) {
+				if (isOxcParsePanic(err)) attribs[attr] = SYNTAX_ERROR_STUB;
+				else throw err;
+			}
 		}
 	}
 
@@ -853,13 +862,19 @@ function traverseParsedHtml(
 				attribs[SCRIPT_SOURCE_ATTRIBUTE] = bytesToBase64(
 					TextEncoder_encode(js),
 				);
-			const rewritten = rewriteJs(
-				js,
-				"(inline script element)",
-				context,
-				meta,
-				module,
-			);
+			let rewritten: string | Uint8Array;
+			try {
+				rewritten = rewriteJs(
+					js,
+					"(inline script element)",
+					context,
+					meta,
+					module,
+				);
+			} catch (err) {
+				if (isOxcParsePanic(err)) rewritten = SYNTAX_ERROR_STUB;
+				else throw err;
+			}
 			setElementText(
 				node,
 				typeof rewritten === "string"

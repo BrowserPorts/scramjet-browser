@@ -5,25 +5,55 @@ import {
 	_WeakSet as WeakSet,
 	String_replace,
 	String_split,
+	String_toLowerCase,
 	drain,
 } from "@/shared/snapshot";
 
 type Policy = Map<string, string[]>;
-export type CspState = { policies: Policy[]; flush: () => void };
+export type CspState = {
+	policies: Policy[];
+	flush: () => void;
+	dirty: boolean;
+};
 
 function parse(value: string): Policy {
 	const policy: Policy = new Map();
 	for (const directive of drain(String_split(value, ";"))) {
 		const parts = String_split(
 			String_replace(directive, /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""),
-			/[\t\n\f\r ]+/
+			/[\t\n\f\r ]+/,
 		);
 		const values: string[] = [];
 		for (let i = 1; i < parts.length; i++) values[i - 1] = parts[i];
-		const key = parts[0].toLowerCase();
+		const key = String_toLowerCase(parts[0]);
 		if (key && !policy.has(key)) policy.set(key, values);
 	}
 	return policy;
+}
+
+function parsePolicies(headerValue: string): Policy[] {
+	const out: Policy[] = [];
+	const parts = String_split(headerValue, ",");
+	for (let i = 0; i < parts.length; i++) {
+		out[out.length] = parse(parts[i]);
+	}
+	return out;
+}
+
+function listHasTokenCaseInsensitive(
+	list: string[] | undefined,
+	lowerToken: string,
+): boolean {
+	if (!list) return false;
+	for (let i = 0; i < list.length; i++) {
+		if (String_toLowerCase(list[i]) === lowerToken) return true;
+	}
+	return false;
+}
+
+export function invalidateCsp(client: ScramjetClient): void {
+	const state = client.box.cspStates.get(client);
+	if (state) state.dirty = true;
 }
 
 /** The enforced policy container; it survives removal of a delivering meta. */
@@ -31,10 +61,11 @@ export function initializeCsp(client: ScramjetClient): CspState {
 	const existing = client.box.cspStates.get(client);
 	if (existing) return existing;
 	const state: CspState = {
-		policies: (client.initHeaders?.get("content-security-policy") ?? "")
-			.split(",")
-			.map(parse),
+		policies: parsePolicies(
+			client.initHeaders?.get("content-security-policy") ?? "",
+		),
 		flush() {},
+		dirty: true,
 	};
 	client.box.cspStates.set(client, state);
 	if (!("window" in client.global)) return state;
@@ -58,13 +89,9 @@ export function initializeCsp(client: ScramjetClient): CspState {
 
 	// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy -
 	// a policy meta counts once it is a child of the head, and keeps counting
-	// after it is removed. Read when a policy is asked about, rather than
-	// watched for: watching every insertion in every document costs every page
-	// that never has one. A meta put in and taken out again between two checks
-	// is missed
+	// after it is removed. Keep the fast path via head/count/lastChild + explicit
+	// dirty flag invalidated on <meta> mutations and insertions.
 	const seen = new WeakSet<Element>();
-	// and only read again once the head has changed: a meta is put in or
-	// taken out at the end far more often than anywhere else
 	let lastHead: Element | null = null;
 	let lastCount = -1;
 	let lastChild: Element | null = null;
@@ -74,7 +101,15 @@ export function initializeCsp(client: ScramjetClient): CspState {
 		const nHead = new client.native.Element(head);
 		const count = nHead.childElementCount;
 		const child = nHead.lastElementChild;
-		if (head === lastHead && count === lastCount && child === lastChild) return;
+		if (
+			!state.dirty &&
+			head === lastHead &&
+			count === lastCount &&
+			child === lastChild
+		) {
+			return;
+		}
+		state.dirty = false;
 		lastHead = head;
 		lastCount = count;
 		lastChild = child;
@@ -88,18 +123,24 @@ export function initializeCsp(client: ScramjetClient): CspState {
 			)
 				continue;
 			const equiv = element.getAttribute("http-equiv");
-			if (equiv === null || equiv.toLowerCase() !== "content-security-policy")
+			if (
+				equiv === null ||
+				String_toLowerCase(equiv) !== "content-security-policy"
+			)
 				continue;
 			const value =
 				element.getAttribute(internalMirrorAttribute("content")) ??
 				element.getAttribute("content");
 			if (!value) continue;
 			seen.add(children[i]);
-			const policy = parse(value);
-			policy.delete("report-uri");
-			policy.delete("frame-ancestors");
-			policy.delete("sandbox");
-			state.policies.push(policy);
+			const parsed = parsePolicies(value);
+			for (let j = 0; j < parsed.length; j++) {
+				const policy = parsed[j];
+				policy.delete("report-uri");
+				policy.delete("frame-ancestors");
+				policy.delete("sandbox");
+				state.policies[state.policies.length] = policy;
+			}
 		}
 	};
 
@@ -117,23 +158,29 @@ export function assertEvalAllowed(client: ScramjetClient): void {
 	// policy must allow it, with default-src as the fallback for script-src.
 	// https://w3c.github.io/webappsec-csp/#can-compile-strings
 	const policies = policiesFor(client);
-	const trustedRequired = policies.some((policy) =>
-		policy.get("require-trusted-types-for")?.includes("'script'")
-	);
+	let trustedRequired = false;
+	for (let i = 0; i < policies.length; i++) {
+		if (
+			listHasTokenCaseInsensitive(
+				policies[i].get("require-trusted-types-for"),
+				"'script'",
+			)
+		) {
+			trustedRequired = true;
+			break;
+		}
+	}
 	for (const policy of drain(policies)) {
 		const sources = policy.get("script-src") ?? policy.get("default-src");
 		if (
 			trustedRequired &&
-			sources?.some((value) => value.toLowerCase() === "'trusted-types-eval'")
+			listHasTokenCaseInsensitive(sources, "'trusted-types-eval'")
 		)
 			continue;
-		if (
-			sources &&
-			!sources.some((value) => value.toLowerCase() === "'unsafe-eval'")
-		) {
+		if (sources && !listHasTokenCaseInsensitive(sources, "'unsafe-eval'")) {
 			const global = new client.native.window(client.global);
 			throw new global.EvalError(
-				"Evaluating a string as JavaScript violates this document's Content Security Policy."
+				"Evaluating a string as JavaScript violates this document's Content Security Policy.",
 			);
 		}
 	}

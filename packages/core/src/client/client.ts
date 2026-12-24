@@ -786,6 +786,17 @@ export class ScramjetClient {
 		nonce?: string;
 	}) {
 		this.initHeaders = ScramjetHeaders.fromRawHeaders(init.initHeaders);
+		if (iswindow && this.global.document) {
+			this.box.documents.set(this.global.document, this);
+			setClient(this.global.document, this);
+		}
+		// Refresh sandbox flags when the Window is reused for a newly navigated Document
+		const sandboxFlags = this.captureSandboxFlags();
+		this.sandboxedOrigin = sandboxFlags.sandboxedOrigin;
+		this.isSandboxed = sandboxFlags.isSandboxed;
+		this.allowTopNavigation = sandboxFlags.allowTopNavigation;
+		this.allowTopNavigationByUserActivation =
+			sandboxFlags.allowTopNavigationByUserActivation;
 		// the content security policy is this document's response's, not the
 		// one a client hooked early started out with
 		this.box.cspStates.delete(this);

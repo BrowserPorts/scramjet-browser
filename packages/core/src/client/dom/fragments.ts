@@ -9,6 +9,7 @@ import {
 } from "@/shared/snapshot";
 import { Arguments, Returns, Type } from "@client/webidl";
 import { foreignContextForElement } from "@client/dom/markup";
+import { trustedString } from "@client/trustedtypes";
 
 const ELEMENT_NODE = 1;
 const ATTRIBUTE_NODE = 2;
@@ -384,7 +385,14 @@ export default function (client: ScramjetClient, _self: Self) {
 			@Returns("DocumentFragment")
 			@Arguments("(TrustedHTML or DOMString)")
 			createContextualFragment(string: string | TrustedHTML): DocumentFragment {
-				const html = String(string);
+				const html = client.realm
+					? String(string)
+					: trustedString(
+							client,
+							string,
+							"TrustedHTML",
+							"Range createContextualFragment",
+						);
 				const rewritten = rewriteHtml(html, client.context, client.meta, {
 					loadScripts: false,
 					inline: true,

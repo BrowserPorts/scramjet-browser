@@ -2,6 +2,8 @@
  * this is vibe slop for parsing the content of a meta refresh element, which is a bit of a mess
  * @see https://html.spec.whatwg.org/multipage/semantics.html#the-meta-element:the-declarative-refresh-syntax
  */
+import type { ScramjetContext } from "@/shared";
+import { rewriteUrl, type URLMeta } from "@rewriters/url";
 import { Number_parseInt } from "./snapshot";
 export type ParsedDeclarativeRefresh = {
 	time: number;
@@ -43,7 +45,7 @@ function isAsciiAlpha(codePoint: number): boolean {
 }
 
 export function parseDeclarativeRefresh(
-	input: string
+	input: string,
 ): ParsedDeclarativeRefresh | null {
 	if (input.length === 0) {
 		return null;
@@ -161,4 +163,23 @@ export function parseDeclarativeRefresh(
 		urlEnd,
 		url,
 	};
+}
+
+export function rewriteRefresh(
+	value: string,
+	context: ScramjetContext,
+	meta: URLMeta,
+): string {
+	const refresh = parseDeclarativeRefresh(value);
+	if (!refresh || refresh.url === null || refresh.url.length === 0) {
+		return value;
+	}
+
+	return (
+		value.slice(0, refresh.urlStart) +
+		rewriteUrl(refresh.url.trim(), context, meta, {
+			navigateType: "location",
+		}) +
+		value.slice(refresh.urlEnd)
+	);
 }

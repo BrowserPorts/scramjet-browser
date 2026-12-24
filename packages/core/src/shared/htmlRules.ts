@@ -158,10 +158,13 @@ export const htmlRules: {
 		],
 	},
 	{
-		// `<a ping>` / `<area ping>` send Ping-From/Ping-To headers carrying the
-		// real proxy URL and cannot safely go direct; strip the live attribute
-		// and preserve the mirror for JS readback.
-		fn: () => null,
+		// Space-separated ping beacon URLs on `<a ping>` / `<area ping>`:
+		// rewrite each token in-place so beacons route through Scramjet while
+		// preserving content attribute position and mirror readback.
+		fn: (value, context, meta) => {
+			if (!String_trim(value)) return value;
+			return value.replace(/\S+/g, (part) => rewriteUrl(part, context, meta));
+		},
 		ping: ["a", "area"],
 	},
 	{

@@ -204,7 +204,11 @@ export default function (client: ScramjetClient, self: Self) {
 			class extends HTMLFrameElement {
 				@Type("WindowProxy?")
 				get contentWindow(): Window | null {
-					return wrapWindowFor(client, hook(super.contentWindow, this));
+					return wrapWindowFor(
+						client,
+						hook(super.contentWindow, this),
+						frameTargetsCrossOrigin(this),
+					);
 				}
 
 				@Type("Document?")
@@ -217,5 +221,59 @@ export default function (client: ScramjetClient, self: Self) {
 				}
 			},
 		);
+	}
+
+	// Proactively hook newly inserted <iframe>/<frame> elements in non-realm mode
+	// too so accessing `window[0]` / `frames[0]` before reading `contentWindow`
+	// cannot hand back a raw unhooked `about:blank` Window.
+	if (!client.realm && "MutationObserver" in self) {
+		const hookElement = (node: Node) => {
+			if (new client.native.Node(node).nodeType !== 1) return;
+			const el = node as Element;
+			const nEl = new client.native.Element(el);
+			const tag = nEl.localName;
+			if (tag === "iframe") {
+				try {
+					const win = new client.native.HTMLIFrameElement(
+						el as HTMLIFrameElement,
+					).contentWindow;
+					if (win) hook(win, el);
+				} catch {}
+			} else if (tag === "frame" && "HTMLFrameElement" in self) {
+				try {
+					const win = new client.native.HTMLFrameElement(el as HTMLFrameElement)
+						.contentWindow;
+					if (win) hook(win, el);
+				} catch {}
+			}
+			const frames = nEl.querySelectorAll("iframe, frame");
+			for (let i = 0; i < frames.length; i++) {
+				const f = frames[i];
+				const fTag = new client.native.Element(f).localName;
+				try {
+					const win =
+						fTag === "iframe"
+							? new client.native.HTMLIFrameElement(f as HTMLIFrameElement)
+									.contentWindow
+							: "HTMLFrameElement" in self
+								? new client.native.HTMLFrameElement(f as HTMLFrameElement)
+										.contentWindow
+								: null;
+					if (win) hook(win, f);
+				} catch {}
+			}
+		};
+		const doc = new client.native.window(self).document;
+		if (doc) {
+			const observer = new self.MutationObserver((records) => {
+				for (let i = 0; i < records.length; i++) {
+					const added = records[i].addedNodes;
+					for (let j = 0; j < added.length; j++) {
+						hookElement(added[j]);
+					}
+				}
+			});
+			observer.observe(doc, { childList: true, subtree: true });
+		}
 	}
 }

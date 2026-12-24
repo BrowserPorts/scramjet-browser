@@ -18,7 +18,7 @@ import { Arguments, Returns, Type } from "@client/webidl";
 import { nodeClient, trustedString } from "@client/trustedtypes";
 import { rewriteHtml, unrewriteHtml } from "@rewriters/html";
 import { ForeignContext } from "@/shared/rewriters/html";
-import { isHtmlMimeType } from "@/shared/mime";
+import { isHtmlMimeType, isXmlMimeType } from "@/shared/mime";
 import { mirroredAttributeName } from "@client/attributes";
 import { Array_indexOf, String, String_toLowerCase } from "@/shared/snapshot";
 
@@ -107,9 +107,53 @@ export default function (client: ScramjetClient, _self: Self) {
 			foreignContext,
 		});
 
-	const serialize = (html: string, foreignContext: ForeignContext) => {
-		const unrewritten = unrewriteHtml(html, foreignContext, client.context);
+	const isXmlDocument = (node: Node | null): boolean => {
+		if (!node) return false;
+		const nNode = new client.native.Node(node);
+		const owner =
+			nNode.nodeType === 9 ? (node as Document) : nNode.ownerDocument;
+		return owner
+			? isXmlMimeType(new client.native.Document(owner).contentType)
+			: false;
+	};
+
+	const serialize = (
+		html: string,
+		foreignContext: ForeignContext,
+		xmlMode = false,
+	) => {
+		const unrewritten = unrewriteHtml(
+			html,
+			foreignContext,
+			client.context,
+			true,
+			xmlMode,
+		);
 		return client.realm ? client.realm.unstub(unrewritten) : unrewritten;
+	};
+
+	const sanitizeViaInert = (
+		contextElement: Element,
+		html: string,
+		options?: SetHTMLOptions,
+	): string => {
+		const owner =
+			new client.native.Node(contextElement).ownerDocument ??
+			client.global.document;
+		const impl = new client.native.DOMImplementation(
+			new client.native.Document(owner).implementation,
+		);
+		const inert = impl.createHTMLDocument("");
+		const nContext = new client.native.Element(contextElement);
+		const ns = nContext.namespaceURI;
+		const local = nContext.localName;
+		const nInert = new client.native.Document(inert);
+		const container = ns
+			? nInert.createElementNS(ns, local)
+			: nInert.createElement(local);
+		const nContainer = new client.native.Element(container);
+		nContainer.setHTML(html, options);
+		return nContainer.innerHTML;
 	};
 
 	/**
@@ -145,6 +189,7 @@ export default function (client: ScramjetClient, _self: Self) {
 					out += serialize(
 						new client.native.Element(child).outerHTML,
 						insideForeignContext(client, child as Element),
+						isXmlDocument(child),
 					);
 					break;
 			}
@@ -213,24 +258,34 @@ export default function (client: ScramjetClient, _self: Self) {
 				return serialize(
 					super.innerHTML,
 					foreignContextForElement(client, this),
+					isXmlDocument(this),
 				);
 			}
 
 			@Type("(TrustedHTML or [LegacyNullToEmptyString] DOMString)")
 			set outerHTML(value: string) {
+				void super.tagName;
+				const html = client.realm
+					? String(value)
+					: trustedString(
+							nodeClient(client, this),
+							value,
+							"TrustedHTML",
+							"Element outerHTML",
+						);
 				// replacing a child of a script or a style: the fragment is parsed
 				// in that element's raw text context, which makes it one Text node
 				// holding the string as written - that is, more of the program
 				const parent = super.parentNode;
 				if (rawTextElement(parent)) {
-					text.insertText(parent!, this, String(value));
+					text.insertText(parent!, this, html);
 					super.remove();
 
 					return;
 				}
 
 				super.outerHTML = parse(
-					String(value),
+					html,
 					"set Element.prototype.outerHTML",
 					// the fragment replaces this element, so it is parsed in the
 					// context its *parent* supplies
@@ -243,23 +298,35 @@ export default function (client: ScramjetClient, _self: Self) {
 			get outerHTML(): string {
 				// the serialization contains this element's own tag, so it has to be
 				// re-parsed in the context that tag sits in
-				return serialize(super.outerHTML, insideForeignContext(client, this));
+				return serialize(
+					super.outerHTML,
+					insideForeignContext(client, this),
+					isXmlDocument(this),
+				);
 			}
 
 			@Arguments("(TrustedHTML or DOMString)", "optional SetHTMLUnsafeOptions")
 			@Returns("undefined")
 			setHTMLUnsafe(html: string, options?: SetHTMLUnsafeOptions): void {
+				void super.tagName;
+				const source = client.realm
+					? String(html)
+					: trustedString(
+							nodeClient(client, this),
+							html,
+							"TrustedHTML",
+							"Element setHTMLUnsafe",
+						);
 				// the same raw text context as `innerHTML`'s: the markup is the source
 				if (text.kind(this) !== null) {
-					void super.tagName;
-					text.setSource(this, String(html));
+					text.setSource(this, source);
 
 					return;
 				}
 
 				super.setHTMLUnsafe(
 					parse(
-						String(html),
+						source,
 						"Element.prototype.setHTMLUnsafe",
 						foreignContextForElement(client, this),
 					),
@@ -272,8 +339,8 @@ export default function (client: ScramjetClient, _self: Self) {
 			// not URLs, so everything it leaves behind still has to be rewritten
 			@Arguments("DOMString", "optional SetHTMLOptions")
 			@Returns("undefined")
-			// eslint-disable-next-line scramjet-core/intercept-brand-check -- calls super.setHTML on every path; setHTML is missing from lib.dom
 			setHTML(html: string, options?: SetHTMLOptions): void {
+				void super.tagName;
 				// https://wicg.github.io/sanitizer-api/#set-and-filter-html - a
 				// script context is refused outright, and a style's text survives the
 				// sanitizer as text. the native still runs first on an empty string,
@@ -286,13 +353,11 @@ export default function (client: ScramjetClient, _self: Self) {
 					return;
 				}
 
-				super.setHTML(
-					parse(
-						String(html),
-						"Element.prototype.setHTML",
-						foreignContextForElement(client, this),
-					),
-					options,
+				const sanitized = sanitizeViaInert(this, String(html), options);
+				super.innerHTML = parse(
+					sanitized,
+					"Element.prototype.setHTML",
+					foreignContextForElement(client, this),
 				);
 				client.realm?.hookFramesUnder(this);
 			}
@@ -311,6 +376,7 @@ export default function (client: ScramjetClient, _self: Self) {
 				return serialize(
 					super.getHTML(options),
 					foreignContextForElement(client, this),
+					isXmlDocument(this),
 				);
 			}
 
@@ -319,6 +385,14 @@ export default function (client: ScramjetClient, _self: Self) {
 			insertAdjacentHTML(position: string, string: string): void {
 				void super.tagName;
 
+				const source = client.realm
+					? String(string)
+					: trustedString(
+							nodeClient(client, this),
+							string,
+							"TrustedHTML",
+							"Element insertAdjacentHTML",
+						);
 				const where = String_toLowerCase(String(position));
 
 				// a fragment parsed in a script's or a style's context is a single
@@ -335,7 +409,7 @@ export default function (client: ScramjetClient, _self: Self) {
 								: where === "afterbegin"
 									? super.firstChild
 									: null;
-					text.insertText(target!, reference, String(string));
+					text.insertText(target!, reference, source);
 
 					return;
 				}
@@ -349,11 +423,7 @@ export default function (client: ScramjetClient, _self: Self) {
 
 				super.insertAdjacentHTML(
 					position as InsertPosition,
-					parse(
-						String(string),
-						"Element.prototype.insertAdjacentHTML",
-						context,
-					),
+					parse(source, "Element.prototype.insertAdjacentHTML", context),
 				);
 				client.realm?.hookFramesUnder(
 					outside ? (super.parentNode ?? this) : this,
@@ -368,30 +438,50 @@ export default function (client: ScramjetClient, _self: Self) {
 		class extends ShadowRoot {
 			@Type("(TrustedHTML or [LegacyNullToEmptyString] DOMString)")
 			set innerHTML(value: string) {
+				const host = super.host;
+				const source = client.realm
+					? String(value)
+					: trustedString(
+							nodeClient(client, host),
+							value,
+							"TrustedHTML",
+							"ShadowRoot innerHTML",
+						);
 				super.innerHTML = parse(
-					String(value),
+					source,
 					"set ShadowRoot.prototype.innerHTML",
-					foreignContextForElement(client, super.host),
+					foreignContextForElement(client, host),
 				);
 				client.realm?.hookFramesUnder(this);
 			}
 
 			@Type("(TrustedHTML or [LegacyNullToEmptyString] DOMString)")
 			get innerHTML(): string {
+				const host = super.host;
 				return serialize(
 					super.innerHTML,
-					foreignContextForElement(client, super.host),
+					foreignContextForElement(client, host),
+					isXmlDocument(host),
 				);
 			}
 
 			@Arguments("(TrustedHTML or DOMString)", "optional SetHTMLUnsafeOptions")
 			@Returns("undefined")
 			setHTMLUnsafe(html: string, options?: SetHTMLUnsafeOptions): void {
+				const host = super.host;
+				const source = client.realm
+					? String(html)
+					: trustedString(
+							nodeClient(client, host),
+							html,
+							"TrustedHTML",
+							"ShadowRoot setHTMLUnsafe",
+						);
 				super.setHTMLUnsafe(
 					parse(
-						String(html),
+						source,
 						"ShadowRoot.prototype.setHTMLUnsafe",
-						foreignContextForElement(client, super.host),
+						foreignContextForElement(client, host),
 					),
 					options,
 				);
@@ -401,13 +491,12 @@ export default function (client: ScramjetClient, _self: Self) {
 			@Arguments("DOMString", "optional SetHTMLOptions")
 			@Returns("undefined")
 			setHTML(html: string, options?: SetHTMLOptions): void {
-				super.setHTML(
-					parse(
-						String(html),
-						"ShadowRoot.prototype.setHTML",
-						foreignContextForElement(client, super.host),
-					),
-					options,
+				const host = super.host;
+				const sanitized = sanitizeViaInert(host, String(html), options);
+				super.innerHTML = parse(
+					sanitized,
+					"ShadowRoot.prototype.setHTML",
+					foreignContextForElement(client, host),
 				);
 				client.realm?.hookFramesUnder(this);
 			}
@@ -415,9 +504,11 @@ export default function (client: ScramjetClient, _self: Self) {
 			@Arguments("optional GetHTMLOptions")
 			@Returns("DOMString")
 			getHTML(options?: GetHTMLOptions): string {
+				const host = super.host;
 				return serialize(
 					super.getHTML(options),
-					foreignContextForElement(client, super.host),
+					foreignContextForElement(client, host),
+					isXmlDocument(host),
 				);
 			}
 		},
@@ -501,9 +592,12 @@ export default function (client: ScramjetClient, _self: Self) {
 			copy = nRoot.cloneNode(true);
 		} else {
 			const owner = nRoot.ownerDocument;
-			const inert: Document = new client.native.DOMImplementation(
-				new client.native.Document(owner).implementation,
-			).createHTMLDocument("");
+			const nOwner = new client.native.Document(owner);
+			const impl = new client.native.DOMImplementation(nOwner.implementation);
+			const ownerIsXml = isXmlMimeType(nOwner.contentType);
+			const inert: Document = ownerIsXml
+				? impl.createDocument(null, null)
+				: impl.createHTMLDocument("");
 			const nInert = new client.native.Document(inert);
 			if (type === 11) {
 				// a shadow root cannot be imported, but serializes as its
@@ -549,7 +643,14 @@ export default function (client: ScramjetClient, _self: Self) {
 			@Arguments("(TrustedHTML or DOMString)", "DOMParserSupportedType")
 			@Returns("Document")
 			parseFromString(string: string, type: DOMParserSupportedType): Document {
-				const html = String(string);
+				const html = client.realm
+					? String(string)
+					: trustedString(
+							client,
+							string,
+							"TrustedHTML",
+							"DOMParser parseFromString",
+						);
 				const mime = String(type);
 				const isHtml = isHtmlMimeType(mime);
 
@@ -565,8 +666,16 @@ export default function (client: ScramjetClient, _self: Self) {
 					}
 				}
 
+				const fallback = client.fallbackBaseUrl();
+				const parseMeta = {
+					...client.meta,
+					origin: client.meta.origin,
+					base: fallback,
+					fallbackBase: fallback,
+				};
+
 				return super.parseFromString(
-					rewriteHtml(html, client.context, client.meta, {
+					rewriteHtml(html, client.context, parseMeta, {
 						loadScripts: false,
 						inline: true,
 						newDocument: true,

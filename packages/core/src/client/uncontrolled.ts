@@ -699,7 +699,7 @@ export function activateSubresourcesInSubtree(
 			// Only scripts execute once and stay inert after load; stylesheets and
 			// media elements still need re-fetching if reattached after revocation.
 			const completedBlob =
-				spec.tag === "script"
+				spec.destination === "script"
 					? completedBlobUrls.get(el)?.get(attr)
 					: undefined;
 			const isStaleClonedBlob =
