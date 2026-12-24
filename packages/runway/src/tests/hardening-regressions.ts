@@ -310,7 +310,7 @@ export default [
 			document.body.appendChild(f3);
 			await Promise.race([f3Loaded, new Promise((r) => setTimeout(r, 400))]);
 
-			// Non-xlink prefixed :href attribute on SVG <script x:href=...>
+			// Non-xlink and case-variant prefixed :href attributes on SVG <script>
 			// must fail closed so no unrewritten external script loads.
 			const prefixedHrefSvg =
 				'<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink">' +
@@ -323,6 +323,18 @@ export default [
 			f4.src = blobUrl4;
 			document.body.appendChild(f4);
 			await Promise.race([f4Loaded, new Promise((r) => setTimeout(r, 400))]);
+
+			const upperXlinkSvg =
+				'<svg xmlns="http://www.w3.org/2000/svg" xmlns:XLINK="http://www.w3.org/1999/xlink">' +
+				'<script XLINK:href="http://127.0.0.1:' + location.port + '/evil-xlink.js"/></svg>';
+			const blobUrl5 = URL.createObjectURL(
+				new Blob([upperXlinkSvg], { type: "image/svg+xml" }),
+			);
+			const f5 = document.createElement("iframe");
+			const f5Loaded = new Promise((r) => { f5.onload = r; f5.onerror = r; });
+			f5.src = blobUrl5;
+			document.body.appendChild(f5);
+			await Promise.race([f5Loaded, new Promise((r) => setTimeout(r, 400))]);
 
 			await new Promise((r) => setTimeout(r, 150));
 			assertEqual(signals.join(","), "", "fail-closed XML blob/data documents must not execute script");
