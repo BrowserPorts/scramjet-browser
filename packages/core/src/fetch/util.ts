@@ -6,7 +6,7 @@ import { MAX_REFERRER_LENGTH } from "@rewriters/url";
 
 export function normalizeContentType(
 	parsed: ScramjetFetchParsed,
-	headers: ScramjetHeaders
+	headers: ScramjetHeaders,
 ) {
 	if (!isDocument(parsed)) return;
 
@@ -36,8 +36,24 @@ export function isRedirect(response: BareResponse) {
 	);
 }
 
+export function isDocumentDestination(
+	destination: RequestDestination | string,
+) {
+	return (
+		destination === "document" ||
+		destination === "iframe" ||
+		destination === "frame" ||
+		destination === "object" ||
+		destination === "embed"
+	);
+}
+
 export function isDocument(parsed: ScramjetFetchParsed) {
-	return parsed.destination === "document" || parsed.destination === "iframe";
+	return (
+		parsed.destination === "document" ||
+		parsed.destination === "iframe" ||
+		parsed.destination === "frame"
+	);
 }
 
 const REFERRER_POLICIES = new _Set([
@@ -65,7 +81,7 @@ export const DEFAULT_REFERRER_POLICY = "strict-origin-when-cross-origin";
 export function createReferrerString(
 	source: URL,
 	resource: URL,
-	policy: string | null | undefined
+	policy: string | null | undefined,
 ): string {
 	// only http(s) URLs are ever sent: about:, blob: and data: are dropped
 	if (source.protocol !== "http:" && source.protocol !== "https:") return "";

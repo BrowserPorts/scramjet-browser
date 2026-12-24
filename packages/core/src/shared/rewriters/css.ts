@@ -454,7 +454,7 @@ function needsUrlQuoting(value: string): boolean {
 
 type ParenFrame = {
 	name: string;
-	kind: "url" | "import";
+	kind: "url" | "import" | "skip";
 	seenArg: boolean;
 };
 
@@ -480,6 +480,8 @@ export function rewriteCssUrls(
 	let lastEmit = 0;
 	let i = 0;
 	let expectImportTarget = false;
+	// `@namespace [prefix] ("uri" | url("uri"))` names an XML namespace, not a resource URL
+	let inNamespaceRule = false;
 	const parenStack: ParenFrame[] = [];
 
 	const markCurrentFunctionArg = () => {
@@ -528,14 +530,19 @@ export function rewriteCssUrls(
 			i = str.end;
 
 			let urlKind: "url" | "import" | null = null;
-			if (expectImportTarget) {
+			if (inNamespaceRule) {
+				if (parenStack.length > 0) {
+					const top = parenStack[parenStack.length - 1];
+					if (top.name === "url" && !top.seenArg) top.seenArg = true;
+				}
+			} else if (expectImportTarget) {
 				expectImportTarget = false;
 				if (!str.bad) urlKind = "import";
 			} else if (parenStack.length > 0) {
 				const top = parenStack[parenStack.length - 1];
 				if ((top.name === "url" || top.name === "src") && !top.seenArg) {
 					top.seenArg = true;
-					if (!str.bad) urlKind = top.kind;
+					if (!str.bad && top.kind !== "skip") urlKind = top.kind;
 				} else if (
 					top.name === "image-set" ||
 					top.name === "-webkit-image-set"
@@ -563,12 +570,15 @@ export function rewriteCssUrls(
 		// At-keyword token: @ident
 		if (c === 0x40) {
 			expectImportTarget = false;
+			inNamespaceRule = false;
 			markCurrentFunctionArg();
 			if (wouldStartIdent(css, i + 1)) {
 				const ident = consumeIdentSequence(css, i + 1);
 				i = ident.end;
 				if (ident.lower === "import") {
 					expectImportTarget = true;
+				} else if (ident.lower === "namespace") {
+					inNamespaceRule = true;
 				}
 			} else {
 				i++;
@@ -616,9 +626,11 @@ export function rewriteCssUrls(
 				i = fnPrefixEnd;
 
 				if (ident.lower === "url") {
-					const urlKind: "url" | "import" = expectImportTarget
-						? "import"
-						: "url";
+					const urlKind: "url" | "import" | "skip" = inNamespaceRule
+						? "skip"
+						: expectImportTarget
+							? "import"
+							: "url";
 					expectImportTarget = false;
 					markCurrentFunctionArg();
 
@@ -638,7 +650,7 @@ export function rewriteCssUrls(
 						// Unquoted <url-token>
 						const urlTok = consumeUrlToken(css, wsEnd);
 						i = urlTok.end;
-						if (!urlTok.bad && urlTok.value.length > 0) {
+						if (urlKind !== "skip" && !urlTok.bad && urlTok.value.length > 0) {
 							const encoded = rewrite(urlTok.value, urlKind);
 							const fnPrefix = String_slice(css, start, fnPrefixEnd);
 							const serialized = needsUrlQuoting(encoded)
@@ -681,6 +693,7 @@ export function rewriteCssUrls(
 		}
 
 		// Any other delim / punctuation token
+		if (c === 0x3b || c === 0x7b) inNamespaceRule = false;
 		expectImportTarget = false;
 		markCurrentFunctionArg();
 		i++;

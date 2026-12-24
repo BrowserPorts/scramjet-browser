@@ -162,12 +162,18 @@ export function parseRequest(
 		}
 	}
 
-	const referrerSourceUrl =
-		params.referrerSource === undefined
-			? undefined
-			: params.referrerSource
-				? new _URL(params.referrerSource)
-				: null;
+	let referrerSourceUrl: URL | null | undefined;
+	if (params.referrerSource === undefined) {
+		referrerSourceUrl = undefined;
+	} else if (params.referrerSource) {
+		try {
+			referrerSourceUrl = new _URL(params.referrerSource);
+		} catch {
+			referrerSourceUrl = null;
+		}
+	} else {
+		referrerSourceUrl = null;
+	}
 
 	const fetchSiteState =
 		params.fetchSite === "same-origin" ||
@@ -185,17 +191,25 @@ export function parseRequest(
 		| RequestDestination
 		| undefined;
 	// Never allow a query parameter to promote a non-environment fetch (e.g.
-	// `fetch("blob:... ?$dest=document")`) into a document or worker bootstrap
-	// carrying injected cookie snapshots.
+	// `fetch("blob:... ?$dest=document")` or `?$dest=object`) into a document
+	// or worker bootstrap carrying injected cookie snapshots.
 	const canPromoteDestination = (
 		wanted: RequestDestination | undefined,
 	): boolean => {
 		if (!wanted) return false;
-		if (wanted === "document" || wanted === "iframe" || wanted === "frame") {
+		if (
+			wanted === "document" ||
+			wanted === "iframe" ||
+			wanted === "frame" ||
+			wanted === "object" ||
+			wanted === "embed"
+		) {
 			return (
 				request.rawDestination === "document" ||
 				request.rawDestination === "iframe" ||
-				request.rawDestination === "frame"
+				request.rawDestination === "frame" ||
+				request.rawDestination === "object" ||
+				request.rawDestination === "embed"
 			);
 		}
 		if (wanted === "worker" || wanted === "sharedworker") {
@@ -219,7 +233,11 @@ export function parseRequest(
 		// a document is loaded at the URL it was requested with, so that is
 		// the real URL a link back into it has to match
 		rawUrl:
-			destination === "document" || destination === "iframe"
+			destination === "document" ||
+			destination === "iframe" ||
+			destination === "frame" ||
+			destination === "object" ||
+			destination === "embed"
 				? request.rawUrl.href
 				: undefined,
 		topFrameName: params.topFrame,

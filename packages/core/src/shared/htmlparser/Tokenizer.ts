@@ -204,6 +204,9 @@ export default class Tokenizer {
     private baseState = State.Text;
     /** For special parsing behavior inside of script and style tags. */
     private isSpecial = false;
+    /** HTML5 script-data escaped / double-escaped state machine (when currentSequence === Sequences.ScriptEnd). */
+    private scriptState = 0;
+    private scriptMatchLen = 0;
     /** Indicates whether the tokenizer has been paused. */
     running = true;
     /** The offset of the current buffer. */
@@ -242,6 +245,8 @@ export default class Tokenizer {
         this.index = 0;
         this.baseState = State.Text;
         this.isSpecial = false;
+        this.scriptState = 0;
+        this.scriptMatchLen = 0;
         this.currentSequence = Sequences.Empty;
         this.sequenceIndex = 0;
         this.running = true;
@@ -294,6 +299,8 @@ export default class Tokenizer {
         } else if (this.isSpecial) {
             this.state = State.InSpecialTag;
             this.sequenceIndex = 0;
+            this.scriptState = 0;
+            this.scriptMatchLen = 0;
         } else {
             this.state = State.Text;
         }
@@ -366,6 +373,8 @@ export default class Tokenizer {
 
         // No match — abandon special-tag detection.
         this.isSpecial = false;
+        this.scriptState = 0;
+        this.scriptMatchLen = 0;
         this.currentSequence = Sequences.Empty;
         this.sequenceIndex = 0;
         this.state = State.InTagName;
@@ -498,6 +507,211 @@ export default class Tokenizer {
         return this.xmlMode ? !isEndOfTagSection(c) : isASCIIAlpha(c);
     }
 
+    private closeScriptTag(c: number): void {
+        const endOfText = this.index - 8; // length of "</script"
+        if (this.sectionStart < endOfText) {
+            const actualIndex = this.index;
+            this.index = endOfText;
+            this.cbs.ontext(this.sectionStart, endOfText);
+            this.index = actualIndex;
+        }
+        this.isSpecial = false;
+        this.scriptState = 0;
+        this.scriptMatchLen = 0;
+        this.sectionStart = endOfText + 2; // Skip over the `</`
+        this.stateInClosingTagName(c);
+    }
+
+    /**
+     * HTML5 script data, script data escaped, and script data double-escaped states
+     * (WHATWG HTML §13.2.5.15–§13.2.5.31).
+     *
+     * State codes:
+     *  0 = Normal, 1 = NormalLt, 2 = NormalBang, 3 = NormalBangDash, 4 = NormalClose
+     *  5 = Escaped, 6 = EscapedDash, 7 = EscapedDashDash, 8 = EscapedLt, 9 = EscapedClose, 10 = DoubleOpen
+     * 11 = DoubleEscaped, 12 = DoubleDash, 13 = DoubleDashDash, 14 = DoubleLt, 15 = DoubleClose
+     */
+    private stateInScriptTag(c: number): void {
+        // "script" lowercased char codes: s=0x73 c=0x63 r=0x72 i=0x69 p=0x70 t=0x74
+        const SCRIPT = Sequences.ScriptEnd; // [0x3c '<', 0x2f '/', 0x73 's', 0x63 'c', 0x72 'r', 0x69 'i', 0x70 'p', 0x74 't']
+        switch (this.scriptState) {
+            case 0: // Normal
+                if (c === CharCodes.Lt || this.fastForwardTo(CharCodes.Lt)) {
+                    this.scriptState = 1;
+                }
+                break;
+            case 1: // NormalLt (after `<`)
+                if (c === CharCodes.Slash) {
+                    this.scriptState = 4;
+                    this.scriptMatchLen = 0;
+                } else if (c === CharCodes.ExclamationMark) {
+                    this.scriptState = 2;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 1;
+                } else {
+                    this.scriptState = 0;
+                }
+                break;
+            case 2: // NormalBang (after `<!`)
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 3;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 1;
+                } else {
+                    this.scriptState = 0;
+                }
+                break;
+            case 3: // NormalBangDash (after `<!-`)
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 7; // EscapedDashDash (`<!--`)
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 1;
+                } else {
+                    this.scriptState = 0;
+                }
+                break;
+            case 4: // NormalClose (after `</`)
+                if (this.scriptMatchLen === 6) {
+                    if (isEndOfTagSection(c)) {
+                        this.closeScriptTag(c);
+                        return;
+                    }
+                    this.scriptState = c === CharCodes.Lt ? 1 : 0;
+                } else if ((c | 0x20) === SCRIPT[this.scriptMatchLen + 2]) {
+                    this.scriptMatchLen++;
+                } else {
+                    this.scriptState = c === CharCodes.Lt ? 1 : 0;
+                }
+                break;
+            case 5: // Escaped
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 6;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 8;
+                }
+                break;
+            case 6: // EscapedDash (after `-` in Escaped)
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 7;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 8;
+                } else {
+                    this.scriptState = 5;
+                }
+                break;
+            case 7: // EscapedDashDash (after `--` or `<!--`)
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 7;
+                } else if (c === CharCodes.Gt) {
+                    this.scriptState = 0; // `-->`, `<!-->`, `<!--->` return to Normal
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 8;
+                } else {
+                    this.scriptState = 5;
+                }
+                break;
+            case 8: // EscapedLt (after `<` in Escaped)
+                if (c === CharCodes.Slash) {
+                    this.scriptState = 9;
+                    this.scriptMatchLen = 0;
+                } else if ((c | 0x20) === SCRIPT[2]) {
+                    this.scriptState = 10;
+                    this.scriptMatchLen = 1;
+                } else if (c === CharCodes.Dash) {
+                    this.scriptState = 6;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 8;
+                } else {
+                    this.scriptState = 5;
+                }
+                break;
+            case 9: // EscapedClose (after `</` in Escaped)
+                if (this.scriptMatchLen === 6) {
+                    if (isEndOfTagSection(c)) {
+                        this.closeScriptTag(c);
+                        return;
+                    }
+                    this.scriptState =
+                        c === CharCodes.Dash ? 6 : c === CharCodes.Lt ? 8 : 5;
+                } else if ((c | 0x20) === SCRIPT[this.scriptMatchLen + 2]) {
+                    this.scriptMatchLen++;
+                } else {
+                    this.scriptState =
+                        c === CharCodes.Dash ? 6 : c === CharCodes.Lt ? 8 : 5;
+                }
+                break;
+            case 10: // DoubleOpen (after `<s...` in Escaped)
+                if (this.scriptMatchLen === 6) {
+                    if (isEndOfTagSection(c)) {
+                        this.scriptState = 11; // Enter DoubleEscaped
+                    } else {
+                        this.scriptState =
+                            c === CharCodes.Dash ? 6 : c === CharCodes.Lt ? 8 : 5;
+                    }
+                } else if ((c | 0x20) === SCRIPT[this.scriptMatchLen + 2]) {
+                    this.scriptMatchLen++;
+                } else {
+                    this.scriptState =
+                        c === CharCodes.Dash ? 6 : c === CharCodes.Lt ? 8 : 5;
+                }
+                break;
+            case 11: // DoubleEscaped
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 12;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 14;
+                }
+                break;
+            case 12: // DoubleDash
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 13;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 14;
+                } else {
+                    this.scriptState = 11;
+                }
+                break;
+            case 13: // DoubleDashDash
+                if (c === CharCodes.Dash) {
+                    this.scriptState = 13;
+                } else if (c === CharCodes.Gt) {
+                    this.scriptState = 0; // `-->` in DoubleEscaped returns to Normal
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 14;
+                } else {
+                    this.scriptState = 11;
+                }
+                break;
+            case 14: // DoubleLt (after `<` in DoubleEscaped)
+                if (c === CharCodes.Slash) {
+                    this.scriptState = 15;
+                    this.scriptMatchLen = 0;
+                } else if (c === CharCodes.Dash) {
+                    this.scriptState = 12;
+                } else if (c === CharCodes.Lt) {
+                    this.scriptState = 14;
+                } else {
+                    this.scriptState = 11;
+                }
+                break;
+            case 15: // DoubleClose (after `</` in DoubleEscaped)
+                if (this.scriptMatchLen === 6) {
+                    if (isEndOfTagSection(c)) {
+                        this.scriptState = 5; // `</script>` returns to Escaped without closing
+                    } else {
+                        this.scriptState =
+                            c === CharCodes.Dash ? 12 : c === CharCodes.Lt ? 14 : 11;
+                    }
+                } else if ((c | 0x20) === SCRIPT[this.scriptMatchLen + 2]) {
+                    this.scriptMatchLen++;
+                } else {
+                    this.scriptState =
+                        c === CharCodes.Dash ? 12 : c === CharCodes.Lt ? 14 : 11;
+                }
+                break;
+        }
+    }
+
     /**
      * Scan raw-text / RCDATA content for the matching end tag.
      *
@@ -506,6 +720,10 @@ export default class Tokenizer {
      * @param c Current character code point.
      */
     private stateInSpecialTag(c: number): void {
+        if (this.currentSequence === Sequences.ScriptEnd) {
+            this.stateInScriptTag(c);
+            return;
+        }
         if (this.sequenceIndex === this.currentSequence.length) {
             if (isEndOfTagSection(c)) {
                 const endOfText = this.index - this.currentSequence.length;

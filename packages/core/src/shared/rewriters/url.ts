@@ -49,6 +49,8 @@ export type RewriteUrlOptions = {
 export type URLMeta = {
 	origin: _URL;
 	base: _URL;
+	/** Fallback base URL for `<base href>` resolution (e.g. container base for srcdoc). */
+	fallbackBase?: _URL;
 	/**
 	 * The URL the browser has for the document `origin` is the URL of: the
 	 * proxy URL it was loaded from, or the one a history entry has since moved

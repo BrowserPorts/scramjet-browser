@@ -62,6 +62,15 @@ export default function (client: ScramjetClient, _self: Self) {
 			}
 
 			@Arguments("DOMString")
+			@Returns("boolean")
+			webkitMatchesSelector(selectors: string): boolean {
+				const result = super.webkitMatchesSelector(selectors);
+				const hidden = rewriteAttributeSelectors(selectors);
+
+				return hidden === null ? result : super.webkitMatchesSelector(hidden);
+			}
+
+			@Arguments("DOMString")
 			@Returns("Element?")
 			closest(selectors: string): Element | null {
 				const result = super.closest(selectors);

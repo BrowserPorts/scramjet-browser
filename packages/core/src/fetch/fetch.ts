@@ -266,6 +266,7 @@ export async function doHandleFetch(
 			parsed,
 			response,
 			documentPolicy,
+			responseHeaders,
 		);
 
 		// After rewriting HTML, the body is a JS string which will be encoded as

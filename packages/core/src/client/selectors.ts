@@ -33,6 +33,10 @@ const MIRRORED_NAMES = [
 	"action",
 	"formaction",
 	"poster",
+	"ping",
+	"background",
+	"codebase",
+	"archive",
 	"sandbox",
 	"integrity",
 	"nonce",
@@ -66,8 +70,43 @@ function isWhitespace(c: number): boolean {
 }
 
 /**
+ * Skip a CSS comment (`/* ... *\/`) starting at `i` if present, returning the
+ * index just past the comment (or `i` if no comment starts there).
+ */
+function skipComment(s: string, i: number): number {
+	if (
+		i + 1 < s.length &&
+		String_charCodeAt(s, i) === 0x2f &&
+		String_charCodeAt(s, i + 1) === 0x2a
+	) {
+		i += 2;
+		while (i < s.length) {
+			if (
+				String_charCodeAt(s, i) === 0x2a &&
+				i + 1 < s.length &&
+				String_charCodeAt(s, i + 1) === 0x2f
+			) {
+				return i + 2;
+			}
+			i++;
+		}
+		return s.length;
+	}
+	return i;
+}
+
+function skipWsAndComments(s: string, i: number): number {
+	for (;;) {
+		while (i < s.length && isWhitespace(String_charCodeAt(s, i))) i++;
+		const next = skipComment(s, i);
+		if (next === i) return i;
+		i = next;
+	}
+}
+
+/**
  * The index just past the `]` closing the attribute selector opened at
- * `start`, skipping strings and escapes, or -1 when it is never closed.
+ * `start`, skipping strings, comments, and escapes, or -1 when unclosed.
  */
 function closingBracket(selector: string, start: number): number {
 	let quote = 0;
@@ -81,6 +120,11 @@ function closingBracket(selector: string, start: number): number {
 			if (c === quote) quote = 0;
 			continue;
 		}
+		const afterComment = skipComment(selector, i);
+		if (afterComment !== i) {
+			i = afterComment - 1;
+			continue;
+		}
 		if (c === 0x22 || c === 0x27) quote = c;
 		else if (c === 0x5d) return i + 1;
 	}
@@ -90,16 +134,16 @@ function closingBracket(selector: string, start: number): number {
 
 /**
  * The attribute name an attribute selector's body tests for, with its CSS
- * escapes decoded and its namespace prefix dropped.
+ * escapes decoded and its namespace prefix noted.
  */
 function attributeName(body: string): {
 	name: string;
 	start: number;
 	end: number;
 	namespaced: boolean;
+	namespacePrefix: string;
 } {
-	let i = 0;
-	while (i < body.length && isWhitespace(String_charCodeAt(body, i))) i++;
+	let i = skipWsAndComments(body, 0);
 	let start = i;
 
 	const ident = (): string => {
@@ -122,16 +166,18 @@ function attributeName(body: string): {
 					}
 					const point = Number_parseInt(hex, 16);
 					out += String_fromCodePoint(
-						point === 0 || point > 0x10ffff ? 0xfffd : point
+						point === 0 || point > 0x10ffff ? 0xfffd : point,
 					);
 				} else if (i < body.length) {
 					out += body[i++];
 				}
 				continue;
 			}
-			// the end of a name: whitespace, a namespace separator, a matcher,
-			// or the case-sensitivity flag after one
+			// stop at comments, whitespace, namespace separator, or matcher
 			if (
+				(c === 0x2f &&
+					i + 1 < body.length &&
+					String_charCodeAt(body, i + 1) === 0x2a) ||
 				isWhitespace(c) ||
 				c === 0x7c || // |
 				c === 0x3d || // =
@@ -152,17 +198,19 @@ function attributeName(body: string): {
 	// is not the start of `|=`) is a namespace prefix
 	let name = String_charCodeAt(body, i) === 0x2a ? (i++, "*") : ident();
 	let namespaced = false;
+	let namespacePrefix = "";
 	if (
 		String_charCodeAt(body, i) === 0x7c &&
 		String_charCodeAt(body, i + 1) !== 0x3d
 	) {
 		namespaced = true;
+		namespacePrefix = name;
 		i++;
 		start = i;
 		name = ident();
 	}
 
-	return { name, start, end: i, namespaced };
+	return { name, start, end: i, namespaced, namespacePrefix };
 }
 
 /**
@@ -185,6 +233,11 @@ export function rewriteAttributeSelectors(selector: string): string | null {
 			if (c === quote) quote = 0;
 			continue;
 		}
+		const afterComment = skipComment(selector, i);
+		if (afterComment !== i) {
+			i = afterComment - 1;
+			continue;
+		}
 		if (c === 0x22 || c === 0x27) {
 			quote = c;
 			continue;
@@ -197,14 +250,18 @@ export function rewriteAttributeSelectors(selector: string): string | null {
 		const body = String_substring(
 			selector,
 			i + 1,
-			end === -1 ? stop : stop - 1
+			end === -1 ? stop : stop - 1,
 		);
 		const attribute = attributeName(body);
 		if (isInternalAttribute(attribute.name)) {
 			out += String_substring(selector, last, i) + NEVER;
 			last = stop;
 			changed = true;
-		} else if (!attribute.namespaced) {
+		} else if (
+			!attribute.namespaced ||
+			attribute.namespacePrefix === "" ||
+			attribute.namespacePrefix === "*"
+		) {
 			const name = String_toLowerCase(attribute.name);
 			if (canHaveMirror(name)) {
 				const mirrorName = mirrorAttributeName(name);
@@ -215,12 +272,14 @@ export function rewriteAttributeSelectors(selector: string): string | null {
 					mirrorName +
 					String_substring(body, attribute.end) +
 					"]";
-				// An attribute selector tests the value visible to the page. If a
-				// mirror exists, the live attribute is hidden by that mirror's value.
-				// https://drafts.csswg.org/selectors/#attribute-selectors
-				out +=
-					String_substring(selector, last, i) +
-					`:is(${original}:not([${mirrorName}]),${mirror})`;
+				// Never match the live `nonce` attribute directly: Scramjet stamps
+				// its own realm CSP nonce there without a mirror, so matching live
+				// `[nonce^=...]` would leak the secret nonce character-by-character.
+				const replacement =
+					name === "nonce"
+						? mirror
+						: `:is(${original}:not([${mirrorName}]),${mirror})`;
+				out += String_substring(selector, last, i) + replacement;
 				last = stop;
 				changed = true;
 			}

@@ -101,7 +101,7 @@ export function encodeXML(input: string): string {
  */
 function getEscaper(
 	regex: RegExp,
-	map: SafeMap<number, string>
+	map: SafeMap<number, string>,
 ): (data: string) => string {
 	return function escape(data: string): string {
 		let match: RegExpExecArray | null;
@@ -135,7 +135,7 @@ export const escapeAttribute: (data: string) => string = getEscaper(
 		[34, "&quot;"],
 		[38, "&amp;"],
 		[160, "&nbsp;"],
-	])
+	]),
 );
 
 /**
@@ -150,7 +150,7 @@ export const escapeText: (data: string) => string = getEscaper(
 		[60, "&lt;"],
 		[62, "&gt;"],
 		[160, "&nbsp;"],
-	])
+	]),
 );
 
 function caseMap(names: string[]): SafeMap<string, string> {
@@ -288,7 +288,7 @@ const unencodedElements = new SafeSet([
  */
 function formatAttributes(
 	attributes: { [name: string]: unknown },
-	xmlMode: XmlMode
+	xmlMode: XmlMode,
 ) {
 	const encode = xmlMode ? encodeXML : escapeAttribute;
 
@@ -359,24 +359,29 @@ const singleTag = new SafeSet([
  */
 export function render(
 	node: AnyNode | ArrayLike<AnyNode>,
-	xmlMode: XmlMode = false
+	xmlMode: XmlMode = false,
+	scriptingEnabled = true,
 ): string {
 	const nodes = "length" in node ? node : [node];
 
 	let output = "";
 	let index = 0;
 	while (index < nodes.length) {
-		output += renderNode(nodes[index], xmlMode);
+		output += renderNode(nodes[index], xmlMode, scriptingEnabled);
 		index++;
 	}
 
 	return output;
 }
 
-function renderNode(node: AnyNode, xmlMode: XmlMode): string {
+function renderNode(
+	node: AnyNode,
+	xmlMode: XmlMode,
+	scriptingEnabled: boolean,
+): string {
 	switch (node.type) {
 		case ElementType.Root: {
-			return render(node.children, xmlMode);
+			return render(node.children, xmlMode, scriptingEnabled);
 		}
 		case ElementType.Directive: {
 			return `<${node.data}>`;
@@ -388,10 +393,10 @@ function renderNode(node: AnyNode, xmlMode: XmlMode): string {
 			return `<![CDATA[${(node.children[0] as Text).data}]]>`;
 		}
 		case ElementType.Tag: {
-			return renderTag(node, xmlMode);
+			return renderTag(node, xmlMode, scriptingEnabled);
 		}
 		case ElementType.Text: {
-			return renderText(node, xmlMode);
+			return renderText(node, xmlMode, scriptingEnabled);
 		}
 	}
 }
@@ -410,7 +415,11 @@ const foreignModeIntegrationPoints = new SafeSet([
 
 const foreignElements = new SafeSet(["svg", "math"]);
 
-function renderTag(element: Element, xmlMode: XmlMode) {
+function renderTag(
+	element: Element,
+	xmlMode: XmlMode,
+	scriptingEnabled: boolean,
+) {
 	// Handle SVG / MathML in HTML
 	if (xmlMode === "foreign") {
 		/* Fix up mixed-case element names */
@@ -440,7 +449,7 @@ function renderTag(element: Element, xmlMode: XmlMode) {
 	} else {
 		tag += ">";
 		if (element.children.length > 0) {
-			tag += render(element.children, xmlMode);
+			tag += render(element.children, xmlMode, scriptingEnabled);
 		}
 
 		if (!!xmlMode || !singleTag.has(element.name)) {
@@ -451,16 +460,19 @@ function renderTag(element: Element, xmlMode: XmlMode) {
 	return tag;
 }
 
-function renderText(element: Text, xmlMode: XmlMode) {
+function renderText(
+	element: Text,
+	xmlMode: XmlMode,
+	scriptingEnabled: boolean,
+) {
 	let data = element.data || "";
+	const parentName = element.parent ? (element.parent as Element).name : "";
+	const rawParent =
+		!xmlMode &&
+		unencodedElements.has(parentName) &&
+		(scriptingEnabled || parentName !== "noscript");
 
-	if (
-		!(
-			!xmlMode &&
-			element.parent &&
-			unencodedElements.has((element.parent as Element).name)
-		)
-	) {
+	if (!rawParent) {
 		data = xmlMode ? encodeXML(data) : escapeText(data);
 	}
 

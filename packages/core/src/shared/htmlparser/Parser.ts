@@ -116,10 +116,64 @@ const voidElements = new SafeSet([
 const foreignContextElements = new SafeSet(["math", "svg"]);
 
 /**
+ * HTML5 foreign-content breakout start tags: encountering any of these while
+ * inside SVG or MathML closes all open foreign elements down to the nearest
+ * HTML integration point or HTML element.
+ * https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inforeign
+ */
+const foreignBreakoutTags = new SafeSet([
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "hr",
+    "i",
+    "img",
+    "li",
+    "listing",
+    "menu",
+    "meta",
+    "nobr",
+    "ol",
+    "p",
+    "pre",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strong",
+    "strike",
+    "sub",
+    "sup",
+    "table",
+    "tt",
+    "u",
+    "ul",
+    "var",
+]);
+
+/**
  * Elements that can be used to integrate HTML content within foreign namespaces (e.g., SVG or MathML).
  *
  * Entries must use the SVG-adjusted casing (e.g. "foreignObject" not
  * "foreignobject") since they are compared against adjusted tag names.
+ * Note: `annotation-xml` is checked conditionally in `endOpenTag` based on its `encoding` attribute.
  */
 const htmlIntegrationElements = new SafeSet([
     "mi",
@@ -127,7 +181,6 @@ const htmlIntegrationElements = new SafeSet([
     "mn",
     "ms",
     "mtext",
-    "annotation-xml",
     "foreignObject",
     "desc",
     "title",
@@ -322,6 +375,7 @@ export class Parser implements Callbacks {
     private attribs: null | NullRecord<string> = null;
     private readonly stack: NullArray<string> = nullArray();
     private readonly foreignContext: NullArray<ForeignContext>;
+    private readonly foreignContextPushed: NullArray<boolean> = nullArray();
     private readonly cbs: Partial<Handler>;
     private readonly lowerCaseTagNames: boolean;
     private readonly lowerCaseAttributeNames: boolean;
@@ -473,6 +527,22 @@ export class Parser implements Callbacks {
             return;
         }
 
+        if (
+            this.htmlMode &&
+            this.isInForeignContext() &&
+            foreignBreakoutTags.has(String_toLowerCase(name))
+        ) {
+            while (this.stack.length > 0 && this.isInForeignContext()) {
+                this.popElement(true);
+            }
+            // If we popped out of foreign context, re-apply HTML lowercase tag name
+            if (!this.isInForeignContext()) {
+                name = String_toLowerCase(name);
+                if (name === "image") name = "img";
+                this.tagname = name;
+            }
+        }
+
         const impliesClose = this.htmlMode && openImpliesClose.get(name);
 
         if (impliesClose) {
@@ -482,16 +552,24 @@ export class Parser implements Callbacks {
         }
         if (!this.isVoidElement(name)) {
             Array_unshift(this.stack, name);
+            let pushedContext = false;
 
             if (this.htmlMode) {
                 if (name === "svg") {
                     Array_unshift(this.foreignContext, ForeignContext.Svg);
+                    pushedContext = true;
                 } else if (name === "math") {
                     Array_unshift(this.foreignContext, ForeignContext.MathML);
-                } else if (htmlIntegrationElements.has(name)) {
+                    pushedContext = true;
+                } else if (
+                    this.isInForeignContext() &&
+                    htmlIntegrationElements.has(name)
+                ) {
                     Array_unshift(this.foreignContext, ForeignContext.None);
+                    pushedContext = true;
                 }
             }
+            Array_unshift(this.foreignContextPushed, pushedContext);
         }
         this.cbs.onopentagname?.(name);
         if (this.cbs.onopentag) this.attribs = Object_create(null);
@@ -499,6 +577,47 @@ export class Parser implements Callbacks {
 
     private endOpenTag(isImplied: boolean) {
         this.startIndex = this.openTagStart;
+
+        // `<font>` with color/face/size breaks out of foreign content per HTML5.
+        if (
+            this.htmlMode &&
+            this.tagname === "font" &&
+            this.stack[0] === "font" &&
+            this.isInForeignContext() &&
+            this.attribs &&
+            (Object_hasOwn(this.attribs, "color") ||
+                Object_hasOwn(this.attribs, "face") ||
+                Object_hasOwn(this.attribs, "size"))
+        ) {
+            const savedAttribs = this.attribs;
+            // Pop the prematurely-pushed `font` and any open foreign ancestors
+            Array_shift(this.stack);
+            const fontPushed = Array_shift(this.foreignContextPushed);
+            if (fontPushed) Array_shift(this.foreignContext);
+            while (this.stack.length > 0 && this.isInForeignContext()) {
+                this.popElement(true);
+            }
+            Array_unshift(this.stack, "font");
+            Array_unshift(this.foreignContextPushed, false);
+            this.attribs = savedAttribs;
+        }
+
+        // `<math><annotation-xml>` is an HTML integration point ONLY when
+        // encoding is case-insensitively "text/html" or "application/xhtml+xml".
+        if (
+            this.htmlMode &&
+            this.tagname === "annotation-xml" &&
+            this.stack[0] === "annotation-xml" &&
+            this.foreignContext[0] === ForeignContext.MathML &&
+            this.attribs &&
+            typeof this.attribs.encoding === "string"
+        ) {
+            const enc = String_toLowerCase(this.attribs.encoding);
+            if (enc === "text/html" || enc === "application/xhtml+xml") {
+                Array_unshift(this.foreignContext, ForeignContext.None);
+                this.foreignContextPushed[0] = true;
+            }
+        }
 
         if (this.attribs) {
             this.cbs.onopentag?.(this.tagname, this.attribs, isImplied);
@@ -575,7 +694,20 @@ export class Parser implements Callbacks {
      */
     onselfclosingtag(endIndex: number): void {
         this.endIndex = endIndex;
-        if (this.recognizeSelfClosing || this.isInForeignContext()) {
+        // Self-closing foreign elements (including HTML integration points like
+        // SVG `<title/>`, `<desc/>`, `<foreignObject/>`, which already pushed
+        // `ForeignContext.None` onto `foreignContext`) close immediately.
+        const isForeignIntegrationSelfClose =
+            this.htmlMode &&
+            this.foreignContext.length > 1 &&
+            this.foreignContext[0] === ForeignContext.None &&
+            this.foreignContextPushed[0] === true &&
+            this.stack[0] === this.tagname;
+        if (
+            this.recognizeSelfClosing ||
+            this.isInForeignContext() ||
+            isForeignIntegrationSelfClose
+        ) {
             this.closeCurrentTag(false);
 
             // Set `startIndex` for next node
@@ -594,11 +726,8 @@ export class Parser implements Callbacks {
     private popElement(implied: boolean): void {
         // biome-ignore lint/style/noNonNullAssertion: The element is guaranteed to exist.
         const element = Array_shift(this.stack)!;
-        if (
-            this.htmlMode &&
-            (foreignContextElements.has(element) ||
-                htmlIntegrationElements.has(element))
-        ) {
+        const pushed = Array_shift(this.foreignContextPushed);
+        if (this.htmlMode && pushed) {
             Array_shift(this.foreignContext);
         }
         this.cbs.onclosetag?.(element, implied);

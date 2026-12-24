@@ -455,17 +455,19 @@ function rewriteHtmlInner(
 					return true;
 				}
 			}
-
-			return false;
 		}
+
+		return false;
 	}
 
 	const isQuirky = detectQuirks();
 
 	if (htmlcontext.loadScripts) {
 		const injectedNonce = markupNonce(context, htmlcontext);
+		const isXml = htmlcontext.xmlMode === true;
 		const script = (src: string) =>
 			new Element("script", {
+				...(isXml ? { xmlns: "http://www.w3.org/1999/xhtml" } : {}),
 				src,
 				[injectedAttribute]: "true",
 				...(injectedNonce === undefined ? {} : { nonce: injectedNonce }),
@@ -478,7 +480,25 @@ function rewriteHtmlInner(
 			(source) => rewriteInjectedJs(source, "document", context, meta),
 		);
 
-		if (isQuirky) {
+		if (isXml) {
+			// In XML/XHTML/SVG documents, elements cannot be inserted beside the
+			// root element without causing a well-formedness error. Inject inside
+			// <head> if XHTML has one, else first inside the root element itself.
+			for (let i = 0; i < injectScripts.length; i++) {
+				const s = injectScripts[i];
+				if (s.type === ElementType.Tag && !s.attribs.xmlns) {
+					s.attribs.xmlns = "http://www.w3.org/1999/xhtml";
+				}
+			}
+			const xmlRoot = root.children.find(
+				(c): c is Element => c.type === ElementType.Tag,
+			);
+			if (headElement) {
+				headElement.prepend(injectScripts);
+			} else if (xmlRoot) {
+				xmlRoot.prepend(injectScripts);
+			}
+		} else if (isQuirky) {
 			dbg.warn(
 				`detected quirky document structure parsing @ ${meta.origin.href}!`,
 			);
@@ -542,7 +562,11 @@ function rewriteHtmlInner(
 		return props.setRawHtml;
 	}
 
-	return render(root, htmlcontext.xmlMode);
+	return render(
+		root,
+		htmlcontext.xmlMode,
+		htmlcontext.scriptingEnabled ?? true,
+	);
 }
 
 export function rewriteHtml(
@@ -571,9 +595,13 @@ export function unrewriteHtml(
 	html: string,
 	foreignContext?: ForeignContext,
 	context?: ScramjetContext,
+	scriptingEnabled = true,
+	xmlMode = false,
 ) {
 	const root = parseDocument(html, {
 		startingForeignContext: foreignContext,
+		scriptingEnabled,
+		xmlMode,
 	});
 
 	function traverse(node: AnyNode) {
@@ -617,15 +645,19 @@ export function unrewriteHtml(
 			}
 
 			// a style element has no mirror to restore from - the stylesheet is
-			// recovered by running the rewrite backwards
-			const child = node.children[0];
-			if (
-				context &&
-				node.name === "style" &&
-				child !== undefined &&
-				"data" in child
-			) {
-				child.data = unrewriteCss(child.data, context);
+			// recovered by running the rewrite backwards across every text/CDATA child
+			if (context && node.name === "style") {
+				const unrewriteStyleChildren = (parent: Element | CDATA) => {
+					for (let i = 0; i < parent.children.length; i++) {
+						const c = parent.children[i];
+						if (c.type === ElementType.Text) {
+							c.data = unrewriteCss(c.data, context);
+						} else if (c.type === ElementType.CDATA) {
+							unrewriteStyleChildren(c);
+						}
+					}
+				};
+				unrewriteStyleChildren(node);
 			}
 		}
 
@@ -638,7 +670,7 @@ export function unrewriteHtml(
 
 	traverse(root);
 
-	return render(root);
+	return render(root, xmlMode, scriptingEnabled);
 }
 
 /**
@@ -670,7 +702,7 @@ function adoptBaseElement(href: string, meta: URLMeta) {
 	// it are ignored all the same
 	basedMetas.add(meta);
 
-	const base = frozenBaseUrl(href, meta.origin);
+	const base = frozenBaseUrl(href, meta.fallbackBase ?? meta.origin);
 	if (base) meta.base = base;
 }
 
@@ -710,7 +742,7 @@ function traverseParsedHtml(
 	const { attribs } = node;
 	const ruleAttributeNames = getRuleAttributeNames();
 
-	if (node.name === "base" && attribs.href !== undefined) {
+	if (!inTemplate && node.name === "base" && attribs.href !== undefined) {
 		adoptBaseElement(attribs.href, meta);
 	}
 
@@ -888,13 +920,25 @@ function traverseParsedHtml(
 	if (htmlHooks)
 		Tap.dispatchSync(htmlHooks.element, { element: node, meta }, {});
 
+	// Declarative Shadow DOM (<template shadowrootmode="open|closed">) is
+	// active during parse (not inert template content), so its scripts need
+	// the document's realm CSP nonce. Any other shadowrootmode value stays inert.
+	const shadowMode =
+		node.name === "template" && attribs.shadowrootmode !== undefined
+			? String_toLowerCase(attribs.shadowrootmode)
+			: "";
+	const entersInertTemplate =
+		node.name === "template" &&
+		shadowMode !== "open" &&
+		shadowMode !== "closed";
+
 	traverseChildren(
 		node,
 		context,
 		meta,
 		htmlcontext,
 		mirrors,
-		inTemplate || node.name === "template",
+		inTemplate || entersInertTemplate,
 	);
 
 	return node;
@@ -1136,6 +1180,16 @@ export const eventAttributes = [
 	"onbeforecut",
 	"onbeforepaste",
 	"oncommand",
+	// SVG SMIL animation & touch & fullscreen event handlers
+	"onbegin",
+	"onend",
+	"onrepeat",
+	"ontouchstart",
+	"ontouchmove",
+	"ontouchend",
+	"ontouchcancel",
+	"onfullscreenchange",
+	"onfullscreenerror",
 	// https://html.spec.whatwg.org/multipage/webappapis.html#windoweventhandlers -
 	// on a body or frameset they are the window's handlers, and run like any
 	// other

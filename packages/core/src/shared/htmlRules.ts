@@ -101,14 +101,68 @@ export const htmlRules: {
 		fn: (value, context, meta) => rewriteUrl(value, context, meta),
 
 		// url rewrites (non-subresource or navigation/embed elements)
-		src: ["embed", "frame", "input"],
+		src: ["embed", "input", "fencedframe", "portal"],
 		href: ["image"],
 		data: ["object"],
+		background: ["body", "table", "td", "th", "tr"],
+		codebase: ["object"],
 		action: ["form"],
 		formaction: ["button", "input", "textarea", "submit"],
 		// `image` exists in both vocabularies; the SVG one also takes the
 		// legacy spelling
 		"xlink:href": ["image"],
+	},
+	{
+		// Space/comma-separated archive URLs on <object archive="...">
+		fn: (value, context, meta) => {
+			if (!String_trim(value)) return value;
+			return value.replace(/[^,\s]+/g, (part) =>
+				rewriteUrl(part, context, meta),
+			);
+		},
+		archive: ["object"],
+	},
+	{
+		// MathML Core allows `href` on MathML elements. Listed explicitly so it
+		// never overlaps with HTML `a`/`area`/`base`/`link`/`script`/`image`.
+		fn: (value, context, meta) => {
+			if (isFragmentOnly(value)) return value;
+			return rewriteUrl(value, context, meta, { navigateType: "link" });
+		},
+		href: [
+			"math",
+			"mrow",
+			"mi",
+			"mn",
+			"mo",
+			"ms",
+			"mtext",
+			"mfrac",
+			"msqrt",
+			"mroot",
+			"mstyle",
+			"merror",
+			"mpadded",
+			"mphantom",
+			"msub",
+			"msup",
+			"msubsup",
+			"munder",
+			"mover",
+			"munderover",
+			"mmultiscripts",
+			"mtable",
+			"mtr",
+			"mtd",
+			"semantics",
+		],
+	},
+	{
+		// `<a ping>` / `<area ping>` send Ping-From/Ping-To headers carrying the
+		// real proxy URL and cannot safely go direct; strip the live attribute
+		// and preserve the mirror for JS readback.
+		fn: () => null,
+		ping: ["a", "area"],
 	},
 	{
 		fn: (value, context, meta) => {
@@ -170,7 +224,7 @@ export const htmlRules: {
 		// `javascript:`, not a URL - is left as it is, for the browser to
 		// ignore it too.
 		fn: (value, context, meta) => {
-			const base = frozenBaseUrl(value, meta.origin);
+			const base = frozenBaseUrl(value, meta.fallbackBase ?? meta.origin);
 			if (!base) return value;
 
 			const [withoutFragment, fragment] = splitFragment(base.href);
@@ -238,7 +292,7 @@ export const htmlRules: {
 
 			return url;
 		},
-		src: ["iframe"],
+		src: ["iframe", "frame"],
 	},
 	{
 		// is this a good idea?
@@ -316,9 +370,11 @@ export const htmlRules: {
 				value,
 				context,
 				{
-					// for srcdoc origin is the origin of the page that the iframe is on. base and path get dropped
+					// Per HTML spec, srcdoc inherits the container document's full base URL
+					// as its fallback base URL, while its origin is the container's origin.
 					origin: srcdocOrigin(meta),
-					base: srcdocOrigin(meta),
+					base: meta.base,
+					fallbackBase: meta.base,
 					topFrameName: meta.topFrameName,
 					parentFrameName: meta.parentFrameName,
 					initiatorOrigin: meta.initiatorOrigin,
