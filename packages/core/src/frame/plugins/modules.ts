@@ -2,7 +2,10 @@
 import { parse } from "es-module-lexer/js";
 import type { ScramjetMinimalClient } from "@/minimal/client";
 import { NativeMap, NativeSet, NativeURL } from "@/minimal/natives";
-import type { MinimalPluginContext, ScramjetMinimalPlugin } from "@/plugins/types";
+import type {
+	MinimalPluginContext,
+	ScramjetMinimalPlugin,
+} from "@/plugins/types";
 import { identityName } from "@/runtime-identity";
 import { JSON_stringify, Object_defineProperty } from "@/shared/snapshot";
 import { frameOf, identityUrl } from "../state";
@@ -10,11 +13,16 @@ import { frameOf, identityUrl } from "../state";
 /** Modules each module is waiting on while it loads, to tell a cycle from a shared dependency */
 const waits = new NativeMap<string, Set<string>>();
 
-function reaches(from: string, to: string, seen = new NativeSet<string>()): boolean {
+function reaches(
+	from: string,
+	to: string,
+	seen = new NativeSet<string>(),
+): boolean {
 	if (from === to) return true;
 	if (seen.has(from)) return false;
 	seen.add(from);
-	for (const next of waits.get(from) ?? []) if (reaches(next, to, seen)) return true;
+	for (const next of waits.get(from) ?? [])
+		if (reaches(next, to, seen)) return true;
 	return false;
 }
 
@@ -29,6 +37,52 @@ function resolvable(specifier: string): boolean {
 }
 
 /**
+ * Ensures the dynamic-import helper global is defined on `client.global` so callers such as
+ * `frame-prefetch` can invoke {@link rewriteModule} even when `frame-modules` is not registered.
+ */
+export function ensureModuleImportHelper(
+	client: ScramjetMinimalClient,
+): string {
+	const name = helperName(client);
+	const scope = client.global;
+	if (Object.prototype.hasOwnProperty.call(scope, name)) return name;
+	const load = async (specifier: unknown, base: string, options?: unknown) => {
+		const raw = String(specifier);
+		const url = resolvable(raw) ? client.resolve(raw, base) : null;
+		if (!url)
+			throw new TypeError(`Failed to resolve module specifier "${raw}"`);
+		const rec =
+			options && typeof options === "object"
+				? (options as {
+						with?: { type?: unknown };
+						assert?: { type?: unknown };
+					})
+				: undefined;
+		const attrType = rec?.with?.type ?? rec?.assert?.type;
+		const target =
+			url.protocol === "blob:" || url.protocol === "data:"
+				? url.href
+				: attrType === "json"
+					? await client.blob(url, "other", false)
+					: attrType === "css"
+						? await client.blob(url, "style", false)
+						: await client.blob(url, "script", true);
+		return options !== undefined
+			? import(
+					/* @vite-ignore */ /* webpackIgnore: true */ target,
+					options as ImportCallOptions
+				)
+			: import(/* @vite-ignore */ /* webpackIgnore: true */ target);
+	};
+	Object_defineProperty(scope, name, {
+		configurable: true,
+		value: (base: string) => (specifier: unknown, options?: unknown) =>
+			load(specifier, base, options),
+	});
+	return name;
+}
+
+/**
  * A module's text with its imports pointed at blobs: static import and export specifiers become
  * blob URLs of the modules they name (each rewritten the same way), dynamic imports call a helper
  * that does the same at run time, and import.meta.url reads the module's own URL. Found with a
@@ -40,7 +94,7 @@ function resolvable(specifier: string): boolean {
 export async function rewriteModule(
 	client: ScramjetMinimalClient,
 	source: string,
-	url: string
+	url: string,
 ): Promise<string> {
 	let imports: ReturnType<typeof parse>[0];
 	try {
@@ -50,30 +104,62 @@ export async function rewriteModule(
 		return source;
 	}
 	const own = identityUrl(client, url).href;
-	const helper = JSON_stringify(helperName(client));
+	let helper: string | null = null;
 	const edits = await Promise.all(
 		imports.map(async (entry): Promise<[number, number, string] | null> => {
-			if (entry.d === -2)
+			if (entry.type === "import-meta")
 				return [
-					entry.s,
-					entry.e,
+					entry.start,
+					entry.end,
 					`({ url: ${JSON_stringify(own)}, resolve: (specifier) => new URL(specifier, ${JSON_stringify(own)}).href })`,
 				];
-			if (entry.d > -1)
-				return [entry.ss, entry.ss + "import".length, `(globalThis[${helper}](${JSON_stringify(url)}))`];
-			if (entry.n === undefined || !resolvable(entry.n)) return null;
-			const target = client.resolve(entry.n, url);
-			if (!target || target.protocol === "blob:" || target.protocol === "data:") return null;
-			if (reaches(target.href, url)) return [entry.s, entry.e, target.href];
+			if (entry.type === "dynamic") {
+				if (entry.phase !== null) return null;
+				helper ??= JSON_stringify(ensureModuleImportHelper(client));
+				return [
+					entry.importStart,
+					entry.importStart + "import".length,
+					`(globalThis[${helper}](${JSON_stringify(url)}))`,
+				];
+			}
+			if (
+				entry.typeOnly ||
+				entry.phase !== null ||
+				!entry.specifier ||
+				!resolvable(entry.specifier)
+			)
+				return null;
+			const target = client.resolve(entry.specifier, url);
+			if (!target || target.protocol === "blob:" || target.protocol === "data:")
+				return null;
+			const attrType = entry.attributes?.find(([k]) => k === "type")?.[1];
+			if (attrType === "json")
+				return [
+					entry.start,
+					entry.end,
+					await client.blob(target, "other", false),
+				];
+			if (attrType === "css")
+				return [
+					entry.start,
+					entry.end,
+					await client.blob(target, "style", false),
+				];
+			if (reaches(target.href, url))
+				return [entry.start, entry.end, target.href];
 			let waiting = waits.get(url);
 			if (!waiting) waits.set(url, (waiting = new NativeSet()));
 			waiting.add(target.href);
 			try {
-				return [entry.s, entry.e, await client.blob(target, "script", true)];
+				return [
+					entry.start,
+					entry.end,
+					await client.blob(target, "script", true),
+				];
 			} finally {
 				waiting.delete(target.href);
 			}
-		})
+		}),
 	);
 	let output = source;
 	for (const edit of edits
@@ -91,34 +177,20 @@ export async function rewriteModule(
  */
 function install(
 	client: ScramjetMinimalClient,
-	self: typeof globalThis,
-	{ tap }: MinimalPluginContext<ScramjetMinimalClient>
+	_self: typeof globalThis,
+	{ tap }: MinimalPluginContext<ScramjetMinimalClient>,
 ) {
-	const load = async (specifier: unknown, base: string) => {
-		const raw = String(specifier);
-		const url = resolvable(raw) ? client.resolve(raw, base) : null;
-		if (!url) throw new TypeError(`Failed to resolve module specifier "${raw}"`);
-		const target =
-			url.protocol === "blob:" || url.protocol === "data:"
-				? url.href
-				: await client.blob(url, "script", true);
-		return import(/* @vite-ignore */ /* webpackIgnore: true */ target);
-	};
-	const define = () => {
-		const name = helperName(client);
-		if (Object.prototype.hasOwnProperty.call(self, name)) return;
-		Object_defineProperty(self, name, {
-			configurable: true,
-			value: (base: string) => (specifier: unknown) => load(specifier, base),
-		});
-	};
-	define();
+	ensureModuleImportHelper(client);
 
 	tap.tap(client.hooks.resource, async ({ url, kind, isModule }, props) => {
 		if (kind !== "script" || !isModule || !props.response.ok) return;
 		// The publication's identity may have arrived since install, which renames the helper
-		define();
-		const text = await rewriteModule(client, await props.response.text(), url.href);
+		ensureModuleImportHelper(client);
+		const text = await rewriteModule(
+			client,
+			await props.response.text(),
+			url.href,
+		);
 		props.response = new Response(text, {
 			status: props.response.status,
 			statusText: props.response.statusText,
@@ -144,7 +216,9 @@ function install(
 		}
 		if (file) {
 			const text = await rewriteModule(client, await file.text(), url.href);
-			props.entry = URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
+			props.entry = URL.createObjectURL(
+				new Blob([text], { type: "text/javascript" }),
+			);
 			return;
 		}
 		if (url.protocol === "blob:" || url.protocol === "data:") return;

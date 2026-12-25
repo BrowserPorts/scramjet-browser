@@ -138,9 +138,14 @@ function install(
 					else if (module) {
 						const text = textOf(element);
 						texts.push(
-							rewriteModule(client, text, base).then((next) => {
-								if (next !== text) replaceText(element, next);
-							}),
+							rewriteModule(client, text, base).then(
+								(next) => {
+									if (next !== text) replaceText(element, next);
+								},
+								(error) => {
+									client.report(error, base);
+								},
+							),
 						);
 					}
 					return;
