@@ -1,5 +1,15 @@
 const STREAM_PORT_MARKER = "$rpc$streamPort";
 
+// Snapshot built-ins before any page script can patch Map/Array/Object prototypes
+const Reflect_apply = Reflect.apply;
+const Array_isArray = Array.isArray;
+const Object_getPrototypeOf = Object.getPrototypeOf;
+const Object_keys = Object.keys;
+const Object_prototype = Object.prototype;
+const Map_get = Map.prototype.get;
+const Map_set = Map.prototype.set;
+const Map_delete = Map.prototype.delete;
+
 function isDataCloneError(err: unknown): boolean {
 	return (
 		typeof err === "object" &&
@@ -238,15 +248,17 @@ function restoreStreamsFromPorts(value: unknown): unknown {
 			},
 		});
 	}
-	if (Array.isArray(value)) {
+	if (Array_isArray(value)) {
 		for (let i = 0; i < value.length; i++) {
 			value[i] = restoreStreamsFromPorts(value[i]);
 		}
 		return value;
 	}
-	if (Object.getPrototypeOf(value) === Object.prototype) {
+	if (Object_getPrototypeOf(value) === Object_prototype) {
 		const rec = value as Record<string, unknown>;
-		for (const k of Object.keys(rec)) {
+		const keys = Object_keys(rec);
+		for (let i = 0; i < keys.length; i++) {
+			const k = keys[i];
 			rec[k] = restoreStreamsFromPorts(rec[k]);
 		}
 	}
@@ -309,9 +321,9 @@ export class RpcHelper<
 			const token = dt.$token;
 			const responseData = restoreStreamsFromPorts(dt.$data);
 			const error = dt.$error;
-			const cb = this.promiseCallbacks.get(token);
+			const cb = Reflect_apply(Map_get, this.promiseCallbacks, [token]);
 			if (!cb) return;
-			this.promiseCallbacks.delete(token);
+			Reflect_apply(Map_delete, this.promiseCallbacks, [token]);
 			if (error !== undefined) {
 				cb.reject(new Error(error));
 			} else {
@@ -367,7 +379,7 @@ export class RpcHelper<
 	): Promise<Remote[Method][1]> {
 		const token = this.counter++;
 		return new Promise((resolve, reject) => {
-			this.promiseCallbacks.set(token, { resolve, reject });
+			Reflect_apply(Map_set, this.promiseCallbacks, [token, { resolve, reject }]);
 			try {
 				this.postWithFallback(
 					{
